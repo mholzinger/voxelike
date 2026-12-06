@@ -1,6 +1,7 @@
 #include "mars.h"
 #include "text.h"
 #include "string.h"
+#include "text_font.h"
 
 #define SOLID_TILES 96   /* second copy of the font, opaque background */
 
@@ -75,4 +76,68 @@ void text_commit(void) {
 		}
 	}
 	dirty_rows = 0;
+}
+
+
+/* Copy the visible glyphs before handing them from the MD text plane to
+ * the 32X. A one-bit glyph has no background, even while its quad tilts. */
+static uint8_t epitaph_tiles[TEXT_H][TEXT_W];
+static uint8_t epitaph_first[TEXT_H], epitaph_limit[TEXT_H];
+
+void text_capture_epitaph(void) {
+	for(int y = 0; y < TEXT_H; y++) {
+		int first = TEXT_W, limit = 0;
+		for(int x = 0; x < TEXT_W; x++) {
+			unsigned tile = shown[y][x] & 0x07ff;
+			if(tile >= 96) tile = 0;
+			if(tile) {
+				if(first == TEXT_W) first = x;
+				limit = x + 1;
+			}
+			epitaph_tiles[y][x] = tile | ((shown[y][x] & TEXT_YELLOW) ? 0x80 : 0);
+		}
+		epitaph_first[y] = first;
+		epitaph_limit[y] = limit;
+	}
+}
+
+void text_draw_epitaph(uint16_t *fb, int sine, int cosine, int zoom, int pan_x, int pan_y) {
+	enum { W = TEXT_W * 8, H = TEXT_H * 8, HINGE = 166, PIXELS = 0x100 };
+	volatile uint16_t *lines = fb;
+	volatile uint32_t *blank = (volatile uint32_t *)(fb + PIXELS);
+	for(int x = 0; x < W / 4; x++) blank[x] = 0x01010101;
+	for(int y = 0; y < H; y++) lines[y] = PIXELS;
+
+	int previous = -1;
+	for(int y = 0; y < H; y++) {
+		int tile_row = y / 8;
+		int limit = epitaph_limit[tile_row];
+		if(!limit) continue;
+		const uint8_t *tiles = epitaph_tiles[tile_row];
+		int dy = y - HINGE;
+		int depth = 256 - ((dy * sine) >> 8);
+		int scale = zoom * 256 / depth;
+		int dest = HINGE + pan_y + ((dy * cosine * scale) >> 16);
+		if((unsigned)dest >= H) continue;
+		int start = ((W / 2 + pan_x) * 256) - W / 2 * scale;
+		unsigned offset = PIXELS + (dest + 1) * (W / 2);
+		volatile uint8_t *row = (volatile uint8_t *)(fb + offset);
+		if(dest != previous) {
+			volatile uint32_t *clear = (volatile uint32_t *)row;
+			for(int x = 0; x < W / 4; x++) clear[x] = 0x01010101;
+			lines[dest] = offset;
+			previous = dest;
+		}
+		for(int x = epitaph_first[tile_row]; x < limit; x++) {
+			unsigned tile = tiles[x];
+			unsigned ink = text_glyphs[tile & 0x7f][y & 7];
+			if(!ink) continue;
+			int px = start + x * 8 * scale;
+			for(int bit = 0; bit < 8; bit++, px += scale) {
+				int at = px >> 8;
+				if((ink & (0x80u >> bit)) && (unsigned)at < W)
+					row[at] = tile & 0x80 ? 3 : 2;
+			}
+		}
+	}
 }

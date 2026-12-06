@@ -29,5 +29,7 @@ void text_tile(int x, int y, uint16_t tile);
 void text_fill(int x, int y, int width, uint16_t color);
 void text_box_outline(int x, int y, int width, int height);
 void text_commit(void);
+void text_capture_epitaph(void);
+void text_draw_epitaph(uint16_t *fb, int sine, int cosine, int zoom, int pan_x, int pan_y);
 
 #endif

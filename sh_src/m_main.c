@@ -45,6 +45,10 @@ static int clamp(int v, int lo, int hi) {
 	return v < lo ? lo : (v > hi ? hi : v);
 }
 
+static int ease_mix(int p) {
+	return ((p * p >> 8) * (768 - 2 * p)) >> 8;
+}
+
 extern int plat_screen_changed;
 extern int plat_step_frames;
 
@@ -153,7 +157,8 @@ static uint32_t test_hall_update_sum;
 #define TIP        8       /* of 256 per frame: tipping over takes half a second */
 #define NORTH      0xC000
 #define NORMAL_PULL (-54)  /* eye distance 111 instead of 122, 10% tighter */
-#define FIGHT_PULL  (-144)  /* same framing during a duel and its finish */
+#define FIGHT_PULL  (-144)
+#define DEFEAT_PULL (FIGHT_PULL - 16)  /* tighter framing for the finishing blow */
 
 static int cam_pull;       /* 0 close in .. 256 pulled back */
 static int cam_flat;       /* 0 full perspective .. 256 none */
@@ -191,10 +196,6 @@ static void camera_quarter_turn(int steps) {
 	persp_yaw += swing;
 	quarter_remaining -= swing;
 	camera_yaw_settled = quarter_remaining == 0;
-}
-
-static int ease_mix(int p) {
-	return ((p * p >> 8) * (768 - 2 * p)) >> 8;
 }
 
 static int duel_weight(void) {
@@ -554,20 +555,23 @@ static void play_defeat(int enemy_x, int enemy_y) {
 	int from_pull = duel_pull(NORMAL_PULL);
 	int previous = 0;
 	int shot = blow.style == DEATH_ARROW_SHOT || blow.style == DEATH_ARROW;
-	int flash_at = shot ? IMPACT : FLASH_AT;
+	int flash_at = vox_death_articulated(blow.style) || shot ? IMPACT : FLASH_AT;
 	uint32_t start = MARS_SYS_COMM12;
 	update_hero_gear();
 	persp_creatures(0);
 	for(;;) {
 		int t = clamp((int)(MARS_SYS_COMM12 - start), 0, end);
+		if(previous < IMPACT - 9 && t >= IMPACT - 9 && t < IMPACT &&
+		   (blow.style == DEATH_CRUSH || split || blow.style == DEATH_DAGGER || blow.style == DEATH_SPEAR))
+			vox_hero_lunge((dx > 0) - (dx < 0), (dy > 0) - (dy < 0));
 		if(t >= flash_at && previous < flash_at) {
 			vox_defeat_flash();
 			persp_creatures(0);
 		}
-		int from = previous < IMPACT - 3 ? IMPACT - 3 : previous;
+		int from = previous < IMPACT - 9 ? IMPACT - 9 : previous;
 		while(from < t) {
 			++from;
-			if(sink && (from == IMPACT || from == IMPACT + 6 || from == IMPACT + 12))
+			if(sink && from == IMPACT)
 				vox_events |= VOX_HURT;
 			if(from == release_at) {
 				persp_death_pose(blow, -1, 1);
@@ -577,7 +581,7 @@ static void play_defeat(int enemy_x, int enemy_y) {
 			sounds();
 			vox_animate();
 		}
-		if(t >= IMPACT - 3) {
+		if(t >= IMPACT - 9) {
 			int pose = pose_ticks && t >= IMPACT && t < release_at;
 			persp_death_pose(blow, pose ? t - IMPACT : -1, 1);
 			persp_creatures(0);
@@ -595,7 +599,7 @@ static void play_defeat(int enemy_x, int enemy_y) {
 		                          swing_out * retreat / 256);
 		int x = hx + dx * eased / 512 + (from_x - hx) * remaining / 256;
 		int y = hy + dy * eased / 512 + (from_y - hy) * remaining / 256;
-		int pull = NORMAL_PULL + (FIGHT_PULL - NORMAL_PULL) * eased / 256 +
+		int pull = NORMAL_PULL + (DEFEAT_PULL - NORMAL_PULL) * eased / 256 +
 		           (from_pull - NORMAL_PULL) * remaining / 256;
 		persp_render((uint16_t *)&MARS_FRAMEBUFFER, x, y, yaw, pull, 0, cam_res);
 		if(shot && t >= IMPACT - 8 && t < IMPACT)
@@ -824,23 +828,27 @@ void game_death(death_blow_t blow) {
 #ifdef PERSP
 	int split = blow.style == DEATH_CUT || blow.style == DEATH_SLICES;
 	int sink = blow.style == DEATH_CRUSH;
-	int staged = split || sink;
+	int staged = split || vox_death_articulated(blow.style);
+	int bloody = (staged && !vox_death_elemental(blow.style)) || blow.style <= DEATH_PIERCE;
+	int shot = blow.style == DEATH_ARROW_SHOT;
 	/* Open the cuts across the screen so both sides stay readable. */
-	if (split) {
+	if (split || (!blow.dx && !blow.dy)) {
 		blow.dx = ((uint16_t)(game_input_yaw() + 0x2000) & 0x4000) != 0;
 		blow.dy = !blow.dx;
 	}
 	enum { ORBIT_TICKS = 180 };
 	const int orbit_start = staged ? 100 : 80;
-	const int retreat_at = orbit_start + ORBIT_TICKS;
 	update_hero_gear();
 	int start_pull = duel_pull(gameplay_pull());
 	int start_flat = cam_flat;
-	const int closest = -172;
+	const int closest = -188;
 	const int orbit_pull = -140;
 #else
-	const int retreat_at = 72;
+	const int orbit_start = 72;
+	enum { ORBIT_TICKS = 0 };
 #endif
+	const int retreat_at = orbit_start + ORBIT_TICKS;
+	const int slow_end = SPATTER + vox_hero_death_duration(orbit_start - SPATTER);
 	const int end = retreat_at + FADE;
 	load_dungeon_screen(0);
 	vox_hero_hit_flash(0);
@@ -868,7 +876,11 @@ void game_death(death_blow_t blow) {
 	int advanced = PUSH - 4;
 	int light = VOX_FULL_LIGHT;
 	for(;;) {
-		int t = clamp((int)(MARS_SYS_COMM12 - start), 0, end);
+		int elapsed = (int)(MARS_SYS_COMM12 - start);
+		int t = elapsed;
+		if(elapsed >= slow_end) t = orbit_start + elapsed - slow_end;
+		else if(elapsed >= SPATTER) t = SPATTER + vox_hero_death_age(elapsed - SPATTER);
+		t = clamp(t, 0, end);
 #ifdef PERSP
 		int previous = advanced;
 #endif
@@ -908,7 +920,7 @@ void game_death(death_blow_t blow) {
 			int pose = staged && t >= SPATTER && t < burst;
 			persp_creatures(pose ? COL_MAXH : 0);
 			persp_death_pose(blow, pose ? t - SPATTER : -1, 0);
-			if((blow.style <= DEATH_PIERCE || blow.style == DEATH_SLICES) && t >= SPATTER + 6)
+			if(bloody && t >= SPATTER + 6)
 				persp_death_pool(hx / CELL, hy / CELL, (unsigned)(t - SPATTER - 6));
 			if(sink && t >= burst - 9 && t < burst)
 				persp_pool_bubble(hx / CELL, hy / CELL, t < burst - 5 ? 1 : 2);
@@ -916,6 +928,9 @@ void game_death(death_blow_t blow) {
 		int cut_view = split ? 0x1800 * ease_mix(clamp(t - SPATTER, 0, 20) * 256 / 20) / 256 : 0;
 		uint16_t yaw = (uint16_t)(game_input_yaw() + cut_view + orbit * 0x10000 / ORBIT_TICKS);
 		persp_render((uint16_t *)&MARS_FRAMEBUFFER, x, y, yaw, pull, flat, cam_res);
+		if(shot && t >= SPATTER - 9 && t < SPATTER)
+			persp_defeat_arrow(hx - blow.dx * 10, hy - blow.dy * 10,
+			                   hx, hy, (t - SPATTER + 10) * 256 / 9);
 #else
 		vox_prepare((uint16_t *)&MARS_FRAMEBUFFER, currentFB, x, y);
 #endif
@@ -928,6 +943,120 @@ void game_death(death_blow_t blow) {
 		if(t == end) break;
 	}
 	blanked = 1;
+}
+
+#if defined(PERSP) && !defined(BOT) && !defined(GRAVEYARD_CAPTURE)
+/* The baked camera path stores native WIDE frames after its CLUT. */
+enum { GRAVE_LAST = 74, GRAVE_FRAME_LONGS = 320 * 112 / 4 };
+extern const uint16_t graveyard_data[];
+
+static void graveyard_palette(int light) {
+	volatile uint16_t *cram = &MARS_CRAM;
+	for(int i = 0; i < 256; i++) {
+		unsigned colour = graveyard_data[i];
+		cram[i] = COLOR((colour & 31) * light / VOX_FULL_LIGHT,
+		                ((colour >> 5) & 31) * light / VOX_FULL_LIGHT,
+		                (colour >> 10) * light / VOX_FULL_LIGHT);
+	}
+}
+
+static void graveyard_draw(int frame) {
+	volatile uint16_t *fb = &MARS_FRAMEBUFFER;
+	for(int row = 0; row < 112; row++) {
+		fb[2 * row] = 0x100 + row * 160;
+		fb[2 * row + 1] = fb[2 * row];
+	}
+	const uint16_t *pixels = graveyard_data + 256 + frame * GRAVE_FRAME_LONGS * 2;
+	fast_memcpy((void *)(fb + 0x100), (void *)pixels, GRAVE_FRAME_LONGS);
+}
+#endif
+
+/* End the approach on a clear view of the complete headstone. */
+void game_graveyard(void) {
+#if defined(PERSP) && defined(GRAVEYARD_CAPTURE)
+	persp_graveyard_begin();
+	text_begin();
+	text_commit();
+	uint32_t start = MARS_SYS_COMM12;
+	vox_graveyard_palette(VOX_FULL_LIGHT);
+	for(int i = 0; i <= 74; i++) {
+		int travel = ease_mix(i * 256 / 74);
+		persp_graveyard((uint16_t *)&MARS_FRAMEBUFFER, travel, travel * travel / 256);
+		swapBuffers();
+		while(MARS_SYS_COMM12 - start < (unsigned)(i + 1) * 18) wait_vblank();
+	}
+	for(;;) wait_vblank();
+#elif defined(PERSP) && !defined(BOT)
+	enum { REVEAL = 14, HOLD = 30, CLOSE_HOLD = 14 };
+	uint32_t start = MARS_SYS_COMM12;
+	int last_frame = -1, last_light = 0;
+	for(;;) {
+		int t = MARS_SYS_COMM12 - start;
+		int frame = clamp(t - HOLD, 0, GRAVE_LAST);
+		if(frame != last_frame) {
+			graveyard_draw(frame);
+			swapBuffers();
+			last_frame = frame;
+		} else {
+			wait_vblank();
+		}
+		int light = VOX_FULL_LIGHT * clamp(t, 0, REVEAL) / REVEAL;
+		if(light != last_light) {
+			graveyard_palette(light);
+			last_light = light;
+		}
+		if(frame == GRAVE_LAST) break;
+	}
+	for(int t = 0; t < CLOSE_HOLD; t++) wait_vblank();
+#endif
+}
+
+/* Rogue's text is on the Mega Drive plane. Fade the 32X palette under
+ * it while holding the last rendered frame in place. */
+void game_graveyard_fade(void) {
+#if defined(PERSP) && !defined(BOT) && !defined(GRAVEYARD_CAPTURE)
+	enum { FADE = 24 };
+	for(int t = 1; t <= FADE; t++) {
+		wait_vblank();
+		graveyard_palette(VOX_FULL_LIGHT * (FADE - t) / FADE);
+	}
+	blanked = 1;
+#endif
+}
+
+/* Kept in initialized data so the warm restart can set it after the ROM
+ * copy and before the SH-2 entry point clears BSS. */
+volatile int game_restart_intro = 1;
+
+void game_epitaph_exit(void) {
+	enum { TIP_TICKS = 28, END = 48 };
+	text_capture_epitaph();
+	MARS_CRAM = 0;
+	volatile uint16_t *palette = &MARS_CRAM;
+	palette[1] = 0;
+	palette[2] = COLOR(31, 31, 31);
+	palette[3] = COLOR(31, 31, 0);
+	text_draw_epitaph((uint16_t *)&MARS_FRAMEBUFFER, 0, 256, 256, 0, 0);
+	swapBuffers();
+	text_begin();
+	text_commit();
+
+	uint32_t start = MARS_SYS_COMM12;
+	for(;;) {
+		int t = clamp((int)(MARS_SYS_COMM12 - start), 0, END);
+		int tip = ease_mix(clamp(t * 256 / TIP_TICKS, 0, 256));
+		int retreat = ease_mix(t * 256 / END);
+		sh2z_fx_t sine, cosine;
+		sh2z_sincos((uint16_t)(tip * 63), &sine, &cosine);
+		int zoom = 256 - retreat * 228 / 256;
+		text_draw_epitaph((uint16_t *)&MARS_FRAMEBUFFER, sine >> 8, cosine >> 8,
+		                  zoom, -retreat * 112 / 256, -retreat * 82 / 256);
+		swapBuffers();
+		int light = 31 * clamp(END - t, 0, 15) / 15;
+		palette[2] = COLOR(light, light, light);
+		palette[3] = COLOR(light, light, 0);
+		if(t == END) break;
+	}
 }
 
 /* One step of a text page: the dungeon picture goes black behind it. */
@@ -981,7 +1110,9 @@ static void stair_frame(int x, int y, int pull, int flat) {
 
 void game_stairs_depart(void) {
 #if defined(PERSP) && !defined(BOT) && !defined(BENCH)
-	enum { PUSH = 16, HOP = 10, STEPS = 3, FADE = 9, END = PUSH + STEPS * HOP };
+	/* Keep the original shot length, with the last step visible before the fade. */
+	enum { PUSH = 12, HOP = 8, STEPS = 3, TRAVERSE = STEPS * HOP,
+	       LAND = PUSH + TRAVERSE, FADE = 9, END = 46, LIP = -4, EXIT = 6 };
 	stair_depth = rogue_depth() + 1;
 	text_begin();
 	text_commit();
@@ -995,16 +1126,21 @@ void game_stairs_depart(void) {
 	uint16_t from_yaw = game_input_yaw();
 	int swing = (int16_t)(best_view(persp_yaw, 15, 0x1000) - from_yaw);
 	int last_sink = -1, last_offset = -4, last_hop = -1, last_light = -1;
+	int last_t = -1;
 	uint32_t start = MARS_SYS_COMM12;
 	for(;;) {
 		int t = clamp((int)(MARS_SYS_COMM12 - start), 0, END);
+		/* On a missed refresh, show the landing before drawing the fade. */
+		if(t > LAND && last_t < LAND) t = LAND;
+		last_t = t;
 		int p = stair_ease(t, PUSH);
-		int descend = clamp(t - PUSH, 0, STEPS * HOP);
-		int step = descend / HOP, beat = descend % HOP;
-		int offset = t < PUSH ? -3 * p / 256 :
-		             -3 + step * 2 + (beat * 2 + HOP / 2) / HOP;
-		int hop = (beat * (HOP - beat) + 8) / 12;
-		int sink = 4 * clamp(t - (END - FADE), 0, FADE) / FADE;
+		int descend = clamp(t - PUSH, 0, TRAVERSE);
+		int beat = descend % HOP;
+		int offset = t < PUSH ? LIP * p / 256 :
+		             LIP + (descend * (EXIT - LIP) + TRAVERSE / 2) / TRAVERSE;
+		int hop = (beat * (HOP - beat) + 4) / 8;
+		int sink = clamp(offset - (CELL / 2 - 1), 0, EXIT) +
+		           4 * clamp(t - (END - FADE), 0, FADE) / FADE;
 		int light = VOX_FULL_LIGHT * clamp(END - t, 0, FADE) / FADE;
 		if(sink != last_sink || offset != last_offset || hop != last_hop) {
 			if(t == 0) persp_creatures(0);
@@ -1013,15 +1149,15 @@ void game_stairs_depart(void) {
 			last_offset = offset;
 			last_hop = hop;
 		}
-		if(light != last_light) {
-			vox_palette(light);
-			last_light = light;
-		}
 		persp_yaw = (uint16_t)(from_yaw + swing * p / 256);
 		stair_frame(from_x + (x - from_x + offset / 2) * p / 256,
 		            from_y + (y - from_y) * p / 256,
 		            from_pull + (STAIR_CLOSE - from_pull) * p / 256,
 		            cam_flat * (256 - p) / 256);
+		if(light != last_light) {
+			vox_palette(light);
+			last_light = light;
+		}
 		if(t == END) break;
 	}
 	blanked = 1;
@@ -1122,13 +1258,17 @@ __attribute__((unused)) static void sega_logo(void) {
 	while(MARS_SYS_COMM8 & SEGA_CTRL_START) wait_vblank();
 }
 
-static void title_screen(void) {
+static void title_screen(int from_epitaph) {
+	(void)from_epitaph;
 	const unsigned last = splash_title_frame();
 	splash_palette_init();
 #if !defined(BOT) && !defined(BENCH) && !defined(SNAP)
 	uint32_t start = MARS_SYS_COMM12;
 	unsigned shown = last;
-	while(!(MARS_SYS_COMM8 & SEGA_CTRL_START)) {
+	int armed = !from_epitaph;
+	for(;;) {
+		if(!(MARS_SYS_COMM8 & SEGA_CTRL_START)) armed = 1;
+		else if(armed) break;
 		unsigned frame = (MARS_SYS_COMM12 - start) / SPLASH_FRAME_TICKS;
 		if(frame >= last) break;
 		if(frame == shown) {
@@ -1249,11 +1389,12 @@ int m_main(void) {
 	}
 	for(;;) wait_vblank();
 #endif
+	int from_epitaph = game_restart_intro == 2;
 #if !defined(BOT) && !defined(BENCH) && !defined(SNAP)
-	sega_logo();
+	if(!from_epitaph) sega_logo();
 #endif
 	/* The moment Start goes down seeds the dungeon. */
-	title_screen();
+	title_screen(from_epitaph);
 	rogue_start();
 	enter_dungeon();
 	rogue_play();   /* draws and reads the pad from inside plat_getkey */

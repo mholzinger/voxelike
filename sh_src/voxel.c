@@ -138,6 +138,7 @@ static const int8_t lunge_reach[LUNGE + 1] = { 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 
 /* A front face is darker than the top face lit by the same light. */
 const uint8_t vox_shadow_material = MAT(MT_SHADOW);
 const uint8_t vox_stone_material = MAT(MT_STONE);
+const uint8_t vox_flame_materials[3] = { MAT(MT_RED), MAT(MT_ORANGE), MAT(MT_YELLOW) };
 const uint8_t vox_blood_material = MAT(MT_FOOD); /* deep red */
 const uint8_t vox_front_shade[N_SHADES] = { 0, 0, 1, 2, 2, 3, 4, 5 };
 
@@ -591,6 +592,9 @@ static void hero_impact(const ent_t *e, death_blow_t blow) {
         [DEATH_SLICES]= { MT_RED,    24, 15,  0, 10 },
         [DEATH_CRUSH] = { MT_RED,    22, 19,  6,  4 },
         [DEATH_PIERCE] = { MT_RED,    20,  6, 32,  8 },
+        [DEATH_DAGGER] = { MT_RED,     9,  6,  2,  6 },
+        [DEATH_SPEAR]  = { MT_RED,    17,  8, 18,  9 },
+        [DEATH_ARROW_SHOT] = { MT_RED, 10,  8, 12, 8 },
         [DEATH_DRAIN] = { MT_PURPLE, 14,  9,  0, 16 },
         [DEATH_FLAME] = { MT_ORANGE, 30, 18,  9, 26 },
         [DEATH_FROST] = { MT_ICE,    20, 10,  6,  8 },
@@ -634,11 +638,11 @@ int vox_body_height(const vcol_t model[CELL][CELL]) {
 
 int vox_enemy_pose_ticks(death_style_t style) {
     static const uint8_t ticks[DEATH_STYLE_COUNT] = {
-        [DEATH_CUT] = DEATH_SPLIT_TICKS, [DEATH_SLICES] = DEATH_SPLIT_TICKS,
-        [DEATH_CRUSH] = DEATH_SINK_TICKS + 10,
-        [DEATH_BOW_STRIKE] = 14, [DEATH_ARROW_SHOT] = 23, [DEATH_ARROW] = 12,
-        [DEATH_DAGGER] = 16, [DEATH_DART] = 22, [DEATH_SHURIKEN] = 20,
-        [DEATH_SPEAR] = 20,
+        [DEATH_CUT] = 30, [DEATH_SLICES] = DEATH_SPLIT_TICKS,
+        [DEATH_CRUSH] = 31,
+        [DEATH_BOW_STRIKE] = 14, [DEATH_ARROW_SHOT] = 29, [DEATH_ARROW] = 12,
+        [DEATH_DAGGER] = 25, [DEATH_DART] = 22, [DEATH_SHURIKEN] = 20,
+        [DEATH_SPEAR] = 30,
     };
     return ticks[style];
 }
@@ -646,10 +650,11 @@ int vox_enemy_pose_ticks(death_style_t style) {
 int vox_hero_death_ticks(death_style_t style) {
     static const uint8_t ticks[DEATH_STYLE_COUNT] = {
         [DEATH_CLAW] = 13, [DEATH_PIERCE] = 15, [DEATH_DRAIN] = 26,
-        [DEATH_FLAME] = 15, [DEATH_FROST] = 30, [DEATH_SPARK] = 7,
+        [DEATH_FLAME] = 48, [DEATH_FROST] = 56, [DEATH_SPARK] = 32,
         [DEATH_COLLAPSE] = 24, [DEATH_SLICES] = DEATH_SPLIT_TICKS,
 #ifdef PERSP
-        [DEATH_CUT] = DEATH_SPLIT_TICKS, [DEATH_CRUSH] = DEATH_SINK_TICKS + 10,
+        [DEATH_CUT] = 46, [DEATH_CRUSH] = DEATH_SINK_TICKS + 10,
+        [DEATH_DAGGER] = 42, [DEATH_SPEAR] = 46, [DEATH_ARROW_SHOT] = 44,
 #else
         [DEATH_CUT] = 9, [DEATH_CRUSH] = 5,
 #endif
@@ -657,12 +662,153 @@ int vox_hero_death_ticks(death_style_t style) {
     return ticks[style];
 }
 
-void vox_death_pose(death_blow_t blow, int age, int cut, int *x, int *y, int *z) {
+int vox_death_articulated(death_style_t style) {
+    return style == DEATH_CRUSH || style == DEATH_CUT || style == DEATH_DAGGER ||
+           style == DEATH_SPEAR || style == DEATH_ARROW_SHOT ||
+           vox_death_elemental(style);
+}
+
+int vox_death_elemental(death_style_t style) {
+    return style == DEATH_FLAME || style == DEATH_FROST || style == DEATH_SPARK;
+}
+
+unsigned vox_death_material(death_style_t style, int age, int height,
+                            int x, int y, int z, unsigned material) {
+    if (style == DEATH_FROST) {
+        int frost_line = (age - 3) * height / 22;
+        int uneven = (x + 3 * y + z) & 3;
+        if (z + uneven <= frost_line) {
+            int crack = (x + y + z / 2 + (z >= height / 2 ? 2 : 0)) & 7;
+            if (age >= 44 && (crack == 0 || (age >= 50 && crack == 4 && z >= height / 2)))
+                return MAT(MT_PAPER);
+            return uneven ? MAT(MT_ICE) : MAT(MT_STONE);
+        }
+    }
+    if (style == DEATH_FLAME && age >= 18 + z + ((x + y) & 3))
+        return MAT(MT_SHADOW);
+    if (style == DEATH_SPARK && (age < 4 || (age >= 8 && age < 12) ||
+                               (age >= 16 && age < 20)) && ((x + y + z) & 1))
+        return MAT(MT_YELLOW);
+    return material;
+}
+
+int vox_death_face(death_style_t style, int age, int face) {
+    return style == DEATH_ARROW_SHOT && age >= 4 ? (face + 1) & 3 : face;
+}
+
+static int ramp(int age, int start, int end, int amount) {
+    if (age <= start) return 0;
+    if (age >= end) return amount;
+    return (age - start) * amount / (end - start);
+}
+
+/* Tip the model as one piece around its feet. The quarter-turn easing is
+ * integer-only and the same transform is used for the final fragments. */
+static void death_tip(int age, int first, int last, int dx, int dy, int *x, int *y, int *z) {
+    static const uint8_t sine[] = { 0, 25, 49, 71, 91, 106, 118, 126, 128 };
+    int step = ramp(age, first, last, 8);
+    if (!step) return;
+    int depth = ((*x - CELL / 2) * dx + (*y - CELL / 2) * dy) / (dx && dy ? 2 : 1);
+    int offset = (*z * sine[step] + depth * (sine[8 - step] - 128)) / 128;
+    *x += dx * offset;
+    *y += dy * offset;
+    *z = (*z * sine[8 - step] + (CELL / 2 - depth) * sine[step]) / 128;
+}
+
+void vox_death_pose(death_blow_t blow, int age, int height, int hero, int *x, int *y, int *z) {
+    int cut = (height + 2) / 3;
+    if (blow.style == DEATH_FLAME) {
+        int lean = age < 27 ? ((age / 4) & 1 ? 1 : -1) : 0;
+        if (*z >= height / 2) {
+            *x += lean * -blow.dy;
+            *y += lean * blow.dx;
+        }
+        *z -= ramp(age, 26, 43, 4);
+        if (*z < 0) *z = 0;
+        death_tip(age, 32, 48, blow.dx, blow.dy, x, y, z);
+        return;
+    }
+    if (blow.style == DEATH_FROST) {
+        if (age >= 12 && age < 36 && *z >= height / 2) {
+            int shake = (age / 4) & 1 ? 1 : -1;
+            *x -= blow.dy * shake;
+            *y += blow.dx * shake;
+            if (*z >= height - 3 && shake > 0) (*z)++;
+        }
+        return;
+    }
+    if (blow.style == DEATH_SPARK) {
+        if (age < 20) {
+            int jerk = age % 8 < 4 ? 1 : -1;
+            if (*z >= height / 2) {
+                *x -= blow.dy * jerk;
+                *y += blow.dx * jerk;
+            }
+            if (jerk > 0) *z += 2;
+        }
+        death_tip(age, 21, 32, blow.dx, blow.dy, x, y, z);
+        return;
+    }
     if (blow.style == DEATH_CRUSH) {
-        /* Three short pummels, then descend through the floor. */
         static const uint8_t stomp[] = { 0, 1, 2, 1, 0, 0 };
-        int sink = age < 18 ? stomp[age % 6] : (age - 18) * COL_MAXH / 22;
-        *z -= sink;
+        if (hero) {
+            int sink = age < 18 ? stomp[age % 6] + age / 6 : 2 + ramp(age, 18, 40, height);
+            *z -= sink;
+        } else {
+            /* A flat pancake rebounds once before slipping into the pool. */
+            int squash = ramp(age, 0, 4, 4) - ramp(age, 7, 10, 1);
+            *z -= (*z * squash) / 8 + ramp(age, 12, 24, height);
+        }
+        return;
+    }
+    if (blow.style == DEATH_CUT) {
+        int side = (blow.dx ? *x : *y) < CELL / 2 ? -1 : 1;
+        int open = hero ? 19 : 11;
+        int slide = ramp(age, open, hero ? 38 : 23, 5);
+        *x += blow.dx * side * slide;
+        *y += blow.dy * side * slide;
+        if (age < open && *z > height / 3) *z += ramp(age, 3, 9, 1);
+        death_tip(age, hero ? 34 : 21, hero ? 46 : 30,
+                  blow.dx * side, blow.dy * side, x, y, z);
+        return;
+    }
+    if (blow.style == DEATH_DAGGER) {
+        int knee = hero ? 12 : 10, tip = hero ? 26 : 15;
+        int side = (*x - CELL / 2) * -blow.dy + (*y - CELL / 2) * blow.dx;
+        if (age < tip && *z >= height / 3 && *z < height * 2 / 3 && side <= -2) {
+            *x += blow.dx * ramp(age, 1, 5, 1) + blow.dy;
+            *y += blow.dy * ramp(age, 1, 5, 1) - blow.dx;
+            *z += ramp(age, 2, 6, 1);
+        }
+        if (*z >= height - 3) *z -= ramp(age, 4, 9, 1);
+        *z -= ramp(age, knee - 3, knee + 6, 3);
+        if (*z < 0) *z = 0;
+        death_tip(age, tip, hero ? 42 : 25, -blow.dx, -blow.dy, x, y, z);
+        return;
+    }
+    if (blow.style == DEATH_SPEAR || blow.style == DEATH_ARROW_SHOT) {
+        int arrow = blow.style == DEATH_ARROW_SHOT;
+        int topple = arrow ? (hero ? 30 : 17) : (hero ? 33 : 20);
+        int shove = ramp(age, 0, arrow ? 5 : 8, arrow ? 4 : 5);
+        if (!arrow && age < topple && *z < 3 &&
+            ((*x - CELL / 2) * -blow.dy + (*y - CELL / 2) * blow.dx) < 0)
+            *z += ramp(age, 2, 7, 2) - ramp(age, topple - 4, topple, 2);
+        if (arrow && age < topple) {
+            if (*z >= height - 3) *z -= ramp(age, 5, 10, 2);
+            int outer = (*x - CELL / 2) * -blow.dy + (*y - CELL / 2) * blow.dx;
+            int reach = ramp(age, hero ? 12 : 7, hero ? 18 : 12, 1);
+            if (*z >= height / 3 && *z < height * 2 / 3 && outer <= -2) {
+                *x -= blow.dy * reach;
+                *y += blow.dx * reach;
+                *z += reach;
+            }
+        }
+        if (!arrow) shove -= ramp(age, topple - 6, topple, 2);
+        *x += blow.dx * shove;
+        *y += blow.dy * shove;
+        int direction = arrow ? 1 : -1;
+        death_tip(age, topple, arrow ? (hero ? 44 : 29) : (hero ? 46 : 30),
+                  direction * blow.dx, direction * blow.dy, x, y, z);
         return;
     }
     int push = 0, drop = 0;
@@ -671,16 +817,9 @@ void vox_death_pose(death_blow_t blow, int age, int cut, int *x, int *y, int *z)
             push = age < 6 ? age / 2 : (14 - age) / 4;
             drop = age > 8 ? 2 : 0;
             break;
-        case DEATH_ARROW_SHOT:
-            push = age < 6 ? age : 5;
-            drop = age > 13 ? (age - 13) / 3 : 0;
-            break;
         case DEATH_ARROW:
             push = age < 6 ? age / 3 : 1;
             drop = age > 6 ? 1 : 0;
-            break;
-        case DEATH_DAGGER:
-            drop = age / 4;
             break;
         case DEATH_DART:
             push = (age / 2) % 3 - 1;
@@ -696,21 +835,13 @@ void vox_death_pose(death_blow_t blow, int age, int cut, int *x, int *y, int *z)
             drop = age / 7;
             break;
         }
-        case DEATH_SPEAR:
-            push = age / 3;
-            drop = age > 12 ? (age - 12) / 4 : 0;
-            break;
         default: break;
     }
     *x += blow.dx * push;
     *y += blow.dy * push;
     *z -= drop;
     int slide = age < 6 ? 0 : (age - 6) * 4 / (DEATH_SPLIT_TICKS - 6);
-    if (blow.style == DEATH_CUT) {
-        int side = (blow.dx ? *x : *y) < CELL / 2 ? -1 : 1;
-        *x += blow.dx * side * slide;
-        *y += blow.dy * side * slide;
-    } else if (blow.style == DEATH_SLICES) {
+    if (blow.style == DEATH_SLICES) {
         int band = *z >= 2 * cut ? 2 : *z >= cut ? 1 : 0;
         int shift = band == 1 ? -slide : band == 2 ? slide : 0;
         *x += blow.dx * shift;
@@ -750,8 +881,8 @@ static void break_body(const ent_t *e, const vcol_t model[CELL][CELL], death_blo
         [DEATH_CRUSH]  = { 3,  2, -15 },
         [DEATH_PIERCE] = { 1, 25,   4 },
         [DEATH_DRAIN]  = { 0,  0,  -9 },
-        [DEATH_FLAME]  = { 2,  5,  23 },
-        [DEATH_FROST]  = { 1,  3,  -3 },
+        [DEATH_FLAME]  = { 2,  1,  15 },
+        [DEATH_FROST]  = { 2,  0,  -7 },
         [DEATH_SPARK]  = { 3,  7,  16 },
         [DEATH_COLLAPSE] = { 0, 0, -15 },
         [DEATH_BOW_STRIKE] = { 2,  6, 10 },
@@ -767,23 +898,27 @@ static void break_body(const ent_t *e, const vcol_t model[CELL][CELL], death_blo
     int floor = lift_under(ex, ey) + e->z;
 
     if (model) {
-        int cut = style == DEATH_SLICES ? (vox_body_height(model) + 2) / 3 : 0;
-        int pose_ticks = vox_enemy_pose_ticks(blow.style);
+        int height = vox_body_height(model);
+        int pose_ticks = e->kind ? vox_enemy_pose_ticks(blow.style) : vox_hero_death_ticks(blow.style);
         unsigned floating_bands = 0;
+        int face = vox_death_face(blow.style, pose_ticks, e->face);
         for (int x = 0; x < CELL; x++) {
             for (int y = 0; y < CELL; y++) {
-                const vcol_t *col = vox_model_column(model, e->face, x, y);
+                const vcol_t *col = vox_model_column(model, face, x, y);
                 for (int z = 0; z < col->h && n_parts < MAX_PARTS; z++) {
                     unsigned material = col->c[z];
                     if (!material || material == VOX_AIR_GAP || material == MAT(MT_SHADOW) ||
                         (x + y + z) % 6) continue;
+                    material = vox_death_material(style, pose_ticks, height, x, y, z, material);
                     int push = breakup[style].push;
                     int vx = (2 * x - 7) * breakup[style].spread + blow.dx * push
                              + (int)(chance() & 7) - 3;
                     int vy = (2 * y - 7) * breakup[style].spread + blow.dy * push
                              + (int)(chance() & 7) - 3;
                     int vz = breakup[style].rise + (int)(chance() & 7);
-                    int kind = PART_CHUNK;
+                    int kind = style == DEATH_FLAME ? PART_SMALL : PART_CHUNK;
+                    if (style == DEATH_FLAME && ((x + y) & 3) == 0)
+                        material = MAT(MT_ORANGE);
                     unsigned band = z >= 9 ? 2 : z >= 3 ? 1 : 0;
                     if (!e->kind && parts != preview_parts && (style == DEATH_CLAW || style == DEATH_PIERCE) && x >= 2 && x <= 5 && y >= 2 && y <= 5 &&
                         !(floating_bands & (1u << band))) {
@@ -794,7 +929,7 @@ static void break_body(const ent_t *e, const vcol_t model[CELL][CELL], death_blo
                     }
                     int px = x, py = y, pz = z;
                     if (pose_ticks && style != DEATH_CRUSH) {
-                        vox_death_pose(blow, pose_ticks, cut, &px, &py, &pz);
+                        vox_death_pose(blow, pose_ticks, height, !e->kind, &px, &py, &pz);
                         if (style == DEATH_CUT || style == DEATH_SLICES) {
                             vx += (px - x) * 3;
                             vy += (py - y) * 3;
@@ -1508,6 +1643,27 @@ void vox_palette(int light) {
             cram[MAT(m) + s] = COLOR(mat_rgb[m][0] * k / (9 * VOX_FULL_LIGHT),
                                      mat_rgb[m][1] * k / (9 * VOX_FULL_LIGHT),
                                      mat_rgb[m][2] * k / (9 * VOX_FULL_LIGHT));
+        }
+    }
+}
+
+
+/* The graveyard borrows palette slots while the dungeon is off screen. */
+void vox_graveyard_palette(int light) {
+    static const uint8_t colours[][4] = {
+        { MT_DIRT2, 10, 9, 8 },    /* earth */
+        { MT_DIRT,  13, 12, 9 },   /* dry patches */
+        { MT_GREEN, 11, 14, 8 },   /* moss */
+        { MT_PURPLE, 7, 8, 9 },    /* distant stone */
+    };
+    volatile uint16_t *cram = &MARS_CRAM;
+    vox_palette(light);
+    for (unsigned i = 0; i < sizeof colours / sizeof colours[0]; i++) {
+        for (int shade = 0; shade < N_SHADES; shade++) {
+            int k = light * (shade + 2);
+            int scale = 9 * VOX_FULL_LIGHT;
+            cram[MAT(colours[i][0]) + shade] = COLOR(colours[i][1] * k / scale,
+                colours[i][2] * k / scale, colours[i][3] * k / scale);
         }
     }
 }

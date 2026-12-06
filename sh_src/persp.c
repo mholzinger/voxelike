@@ -9,6 +9,8 @@ typedef int persp_unit;
 #include "persp.h"
 #include "sh2zam/sh2zam.h"
 #include "baked3d.h"
+#include "baked.h"
+#include "terrain.h"
 #include "../port/plat.h"
 #include "persp_poly.h"
 
@@ -96,7 +98,7 @@ static vmodel_t bump[MAX_BUMPS];
 static uint8_t creature_layers[MAX_BUMPS][CELL][CELL];
 static struct { uint8_t cx, cy; } bumped[MAX_BUMPS];
 static int n_bumped;
-static int runs_ready, bestiary_active;
+static int runs_ready, bestiary_active, graveyard_active;
 static int arrival_altitude;
 static int death_pose_age = -1, death_pose_enemy;
 static death_blow_t death_pose_blow;
@@ -272,17 +274,24 @@ static vmodel_t *bump_for(int cx, int cy) {
     return m;
 }
 
-/* The hero as he is dressed and armed: the body his armour gives him, and
- * his weapon added wherever it stands clear of that. By Rogue's numbers. */
-static const vcol_t (*hero_dressed(unsigned attack))[CELL] {
+static const vcol_t (*hero_body(void))[CELL] {
     static const uint8_t body_of[8] = {
         GEAR_BODY_LEATHER, GEAR_BODY_RING, GEAR_BODY_STUDDED, GEAR_BODY_SCALE,
         GEAR_BODY_CHAIN, GEAR_BODY_SPLINT, GEAR_BODY_BANDED, GEAR_BODY_PLATE,
     };
+    return (unsigned)vox_hero_armor < 8 ? gear_solid[body_of[vox_hero_armor]] : ent_solid[0];
+}
+
+static const vcol_t (*hero_weapon(void))[CELL] {
     static const uint8_t held_of[9] = {
         GEAR_MACE, GEAR_SWORD, GEAR_BOW, GEAR_ARROW, GEAR_DAGGER,
         GEAR_TWO_HANDED_SWORD, GEAR_DART, GEAR_SHURIKEN, GEAR_SPEAR,
     };
+    return (unsigned)vox_hero_weapon < 9 ? gear_solid[held_of[vox_hero_weapon]] : 0;
+}
+
+/* Add the equipped weapon wherever it stands clear of the armor. */
+static const vcol_t (*hero_dressed(unsigned attack))[CELL] {
     static vcol_t made[CELL][CELL];
     static int armor = -2, weapon = -2;
     static const vox_attack_pose_t *last_pose;
@@ -293,8 +302,8 @@ static const vcol_t (*hero_dressed(unsigned attack))[CELL] {
     armor = vox_hero_armor;
     weapon = vox_hero_weapon;
     last_pose = pose;
-    const vcol_t (*body)[CELL] = (unsigned)armor < 8 ? gear_solid[body_of[armor]] : ent_solid[0];
-    const vcol_t (*held)[CELL] = (unsigned)weapon < 9 ? gear_solid[held_of[weapon]] : 0;
+    const vcol_t (*body)[CELL] = hero_body();
+    const vcol_t (*held)[CELL] = hero_weapon();
     memcpy(made, body, sizeof made);
     if (held) {
         for (int x = 0; x < CELL; x++) {
@@ -353,8 +362,11 @@ static int has_skeleton(int kind) {
 /* The skeleton is inside the dressed mesh. Sample it only at the new
  * faces of a cut, and keep the original material around the cut's rim. */
 static const vcol_t (*death_model(int kind, int face, death_blow_t blow, int age))[CELL] {
-    const vcol_t (*body)[CELL] = kind ? ent_solid[kind] : hero_dressed(0);
-    if (age < 7 || (blow.style != DEATH_CUT && blow.style != DEATH_SLICES) ||
+    const vcol_t (*body)[CELL] = kind ? ent_solid[kind] :
+        (blow.style == DEATH_DAGGER && age >= 12) || (blow.style == DEATH_CRUSH && age >= 18)
+        ? hero_body() : hero_dressed(0);
+    if (age < (blow.style == DEATH_CUT ? (kind ? 14 : 23) : 7) ||
+        (blow.style != DEATH_CUT && blow.style != DEATH_SLICES) ||
         !has_skeleton(kind)) return body;
 
     static vcol_t exposed[CELL][CELL];
@@ -420,7 +432,7 @@ void persp_release_defeat(death_blow_t blow) {
 }
 
 void persp_hero_shatter(death_blow_t blow) {
-    vox_hero_shatter(death_model(0, vox_hero_face, blow, DEATH_SPLIT_TICKS), blow);
+    vox_hero_shatter(death_model(0, vox_hero_face, blow, vox_hero_death_ticks(blow.style)), blow);
 }
 
 int persp_hero_height(void) {
@@ -479,6 +491,13 @@ static void place_creatures(int hero_buried, int stair, int offset, int hop) {
         int feet = 0;
         if (rigid) {
             int x = c.x + CELL / 2, y = c.y + CELL / 2;
+            if (stair) {
+                /* Past the lowest tread the hero is inside the well,
+                 * even if the center of the model crosses onto the next tile. */
+                int west = vox_hero_cx * CELL;
+                if (x < west) x = west;
+                if (x >= west + CELL) x = west + CELL - 1;
+            }
             int cx = x >> 3, cy = y >> 3;
             if ((unsigned)cx >= MAP_W || (unsigned)cy >= MAP_H) continue;
             const vmodel_t *ground = &vox_models[vox_tile[cy][cx]];
@@ -1111,6 +1130,33 @@ static void pieces(void) {
     }
 }
 
+static void draw_effect_voxel(int32_t x, int32_t y, int z, unsigned color, int block) {
+    int32_t rx = x - job.ex, ry = y - job.ey;
+    int32_t depth = sh2z_mul(rx, job.c) + sh2z_mul(ry, job.s);
+    int32_t side = sh2z_mul(ry, job.c) - sh2z_mul(rx, job.s);
+    if (depth < job.t_near || depth > job.t_far) return;
+    int fine_x = job.cols > VIEW_W, fine_y = job.rows > VIEW_H;
+    int scale = (int)(inv_t[(depth - job.t_near) >> INV_STEP] >> 4);
+    int col = job.cols / 2 + (((side >> 8) * scale) >> (20 - fine_x));
+    int row = (job.horizon << fine_y) + (((job.eye_h - z) * scale) >> (12 - fine_y));
+    int width = block ? 2 : 1;
+    int height = block ? (fine_y ? 3 : 2) : 1;
+    int pair_col = fine_x ? col / 2 : col;
+    int pairs = fine_x ? (job.cols + 1) / 2 : job.cols;
+    if (col < 0 || col >= job.cols || pair_col + width > pairs ||
+        row < 0 || row + height > job.rows) return;
+    uint8_t *pixel = (uint8_t *)(job.fb + FB_PIXELS) + row * STRIDE;
+    for (int dy = 0; dy < height; dy++) {
+        pair_t *line = (pair_t *)(pixel + dy * STRIDE);
+        line[pair_col] = vox_wtab[color];
+        if (block) line[pair_col + 1] = vox_wtab[color - 2];
+    }
+}
+
+static void draw_small_voxel(int32_t x, int32_t y, int z, unsigned color) {
+    draw_effect_voxel(x, y, z, color, 0);
+}
+
 /* Briefly replay the fatal arrow in the defeat camera. Progress is Q8. */
 void persp_defeat_arrow(int hx, int hy, int ex, int ey, int progress) {
     int dx = ex - hx, dy = ey - hy;
@@ -1118,23 +1164,83 @@ void persp_defeat_arrow(int hx, int hy, int ex, int ey, int progress) {
     if (!length) return;
     int from_z = bestiary_active ? 7 : vox_height_at(hx / CELL, hy / CELL) + 6;
     int to_z = bestiary_active ? 7 : vox_height_at(ex / CELL, ey / CELL) + 6;
-    int fine_x = job.cols > VIEW_W, fine_y = job.rows > VIEW_H;
     for (int i = 3; i >= 0; i--) {
         int along = progress - i * 256 / length;
         if (along < 0) continue;
-        int32_t rx = hx * 65536 + dx * along * 256 - job.ex;
-        int32_t ry = hy * 65536 + dy * along * 256 - job.ey;
-        int32_t depth = sh2z_mul(rx, job.c) + sh2z_mul(ry, job.s);
-        int32_t side = sh2z_mul(ry, job.c) - sh2z_mul(rx, job.s);
-        if (depth < job.t_near || depth > job.t_far) continue;
-        int scale = (int)(inv_t[(depth - job.t_near) >> INV_STEP] >> 4);
-        int col = job.cols / 2 + (((side >> 8) * scale) >> (20 - fine_x));
-        int z = from_z + ((to_z - from_z) * along >> 8);
-        int row = (job.horizon << fine_y) + (((job.eye_h - z) * scale) >> (12 - fine_y));
-        if ((unsigned)col >= (unsigned)job.cols || (unsigned)row >= (unsigned)job.rows) continue;
-        uint8_t *pixel = (uint8_t *)(job.fb + FB_PIXELS) + row * STRIDE;
-        unsigned color = vox_stone_material + (i ? 5 : 7);
-        ((pair_t *)pixel)[fine_x ? col / 2 : col] = vox_wtab[color];
+        draw_small_voxel(hx * 65536 + dx * along * 256, hy * 65536 + dy * along * 256,
+                         from_z + ((to_z - from_z) * along >> 8),
+                         vox_stone_material + (i ? 5 : 7));
+    }
+}
+
+static void draw_dropped_weapon(const vox_creature_t *actor, int ground,
+                                death_blow_t blow, int age) {
+    const vcol_t (*held)[CELL] = hero_weapon();
+    if (!held) return;
+    int sink = blow.style == DEATH_CRUSH;
+    int collapse = age > 29 ? (age - 29) / 2 : 0;
+    if (collapse > 7) collapse = 7;
+    for (int x = 0; x < CELL; x++) for (int y = 0; y < CELL; y++) {
+        const vcol_t *col = vox_model_column(held, actor->face, x, y);
+        for (int z = 0; z < col->h; z++) {
+            unsigned material = col->c[z];
+            if (vox_is_air(material)) continue;
+            int px = x, py = y, pz = z;
+            if (sink) {
+                int lower = col->h > 3 ? col->h - 3 : 0;
+                int descent = age < 35 ? age - 18 : 17;
+                pz -= lower * descent / 17;
+                if (age > 35) pz -= (age - 35) / 3;
+            } else {
+                px -= blow.dx * (2 + z * collapse / 8);
+                py -= blow.dy * (2 + z * collapse / 8);
+                pz = z * (8 - collapse) / 8;
+            }
+            if (pz < 0) continue;
+            draw_small_voxel((actor->x + px) * 65536, (actor->y + py) * 65536,
+                             ground + pz + 1, material + 7);
+        }
+    }
+}
+
+/* Sample rising tongues in world space. Rear flames are drawn before the
+ * body and near flames after it, so the hero stays inside the fire. */
+static void draw_flames(const vox_creature_t *actor, int ground, int age, int front) {
+    static const int8_t ring[8][2] = {
+        { -3, -2 }, { 0, -3 }, { 3, -2 }, { 4, 0 },
+        { 3, 2 }, { 0, 3 }, { -3, 2 }, { -4, 0 },
+    };
+    for (int i = 0; i < 8; i++) {
+        int dx = ring[i][0], dy = ring[i][1];
+        if (front != (dx * job.c + dy * job.s < 0)) continue;
+        int phase = (age + 5 * i) % 13;
+        int limit = age < 18 ? 3 + age / 2 : 12;
+        if (age > 34) limit -= (age - 34) / 2;
+        int tip = limit - 2 + (phase < 7 ? phase / 2 : (12 - phase) / 2);
+        for (int z = 1; z <= tip; z++) {
+            int drift = z >= 6 ? ((age / 4 + i) & 1 ? 1 : -1) : 0;
+            int x = actor->x + CELL / 2 + dx + drift;
+            int y = actor->y + CELL / 2 + dy;
+            unsigned colour = vox_flame_materials[z <= 2 ? 2 : z < tip - 2 ? 1 : 0] + 7;
+            draw_effect_voxel(x * 65536, y * 65536, ground + z, colour, z < tip - 1);
+        }
+        if (tip >= 6)
+            draw_small_voxel((actor->x + CELL / 2 + dx) * 65536,
+                             (actor->y + CELL / 2 + dy) * 65536, ground + tip + 2,
+                             vox_flame_materials[phase < 5 ? 2 : 1] + 7);
+    }
+}
+
+static void draw_lightning(const vox_creature_t *actor, int ground, int height, int age) {
+    if (age >= 20 || age % 8 >= 4) return;
+    static const int8_t bends[] = { 0, 1, 2, 1, 0, -1, -2, -1 };
+    int pulse = age / 8;
+    for (int i = 0; i < 12; i++) {
+        int bend = bends[(i + pulse * 3) & 7];
+        int x = actor->x + CELL / 2 + bend;
+        int y = actor->y + CELL / 2 - pulse;
+        unsigned glow = vox_flame_materials[2] + (i & 1 ? 7 : 5);
+        draw_effect_voxel(x * 65536, y * 65536, ground + height - 3 + i, glow, 1);
     }
 }
 
@@ -1146,10 +1252,16 @@ static void draw_actor_pose(const vox_creature_t *actor, const vcol_t model[CELL
     uint8_t *pixels = (uint8_t *)(job.fb + FB_PIXELS);
     int staged = age >= 0;
     int sliced = staged && blow.style == DEATH_SLICES;
-    int cut = sliced ? (vox_body_height(model) + 2) / 3 : 0;
+    int hero = !actor->kind;
+    int body_height = staged ? vox_body_height(model) : COL_MAXH;
+    int cut = sliced ? (body_height + 2) / 3 : 0;
+    int articulated = staged && vox_death_articulated(blow.style);
+    int face = staged ? vox_death_face(blow.style, age, actor->face) : actor->face;
     /* Slabs slide apart along one axis. Paint the one farthest along
      * the viewing direction first, followed by the base and near slab. */
     int reverse = blow.dx * job.c + blow.dy * job.s < 0;
+    int flames = staged && blow.style == DEATH_FLAME;
+    if (flames) draw_flames(actor, ground, age, 0);
     for (int pass = 0; pass < (sliced ? 3 : 1); pass++) {
         int slab = pass == 1 ? 0 : ((pass == 0) == reverse ? 1 : 2);
         int lo = slab * cut;
@@ -1158,43 +1270,68 @@ static void draw_actor_pose(const vox_creature_t *actor, const vcol_t model[CELL
             int x = job.c >= 0 ? CELL - 1 - ix : ix;
             for (int iy = 0; iy < CELL; iy++) {
                 int y = job.s >= 0 ? CELL - 1 - iy : iy;
-                const vcol_t *col = vox_model_column(model, actor->face, x, y);
+                const vcol_t *col = vox_model_column(model, face, x, y);
                 if (col->h <= lo) continue;
-                int px = x, py = y, pz = lo + altitude;
-                if (staged) vox_death_pose(blow, age, cut, &px, &py, &pz);
-                int32_t rx = ((actor->x + px) * 65536) + 0x8000 - job.ex;
-                int32_t ry = ((actor->y + py) * 65536) + 0x8000 - job.ey;
-                int32_t t = sh2z_mul(rx, job.c) + sh2z_mul(ry, job.s);
-                int32_t u = sh2z_mul(ry, job.c) - sh2z_mul(rx, job.s);
-                if (t < job.t_near || t > job.t_far) continue;
-                int scale = (int)(inv_t[(t - job.t_near) >> INV_STEP] >> 4);
-                int width = ((scale << fine_x) + 4095) >> 12;
-                int rows = ((scale << fine_y) + 4095) >> 12;
-                int left = job.cols / 2 + (((u >> 8) * scale) >> (20 - fine_x)) - width / 2;
-                int right = left + width;
-                if (left < 0) left = 0;
-                if (right > job.cols) right = job.cols;
-                for (int z = lo; z < col->h && z < hi; z++) {
-                    if (vox_is_air(col->c[z])) continue;
-                    int altitude = ground + pz + z - lo + 1;
-                    if (altitude <= ground) continue;
-                    int top = (job.horizon << fine_y) +
-                              (((job.eye_h - altitude) * scale) >> (12 - fine_y));
-                    int bottom = top + rows;
-                    if (top < 0) top = 0;
-                    if (bottom > job.rows) bottom = job.rows;
-                    for (int row = top; row < bottom; row++) {
-                        uint8_t colour = col->c[z] + (row == top ? 7 : 5);
-                        uint8_t *at = pixels + row * STRIDE;
-                        for (int sx = left; sx < right; sx++) {
-                            if (fine_x) at[sx] = colour;
-                            else ((pair_t *)at)[sx] = vox_wtab[colour];
+                int step = articulated ? 1 : hi - lo;
+                for (int layer = lo; layer < hi && layer < col->h; layer += step) {
+                    if (articulated && vox_is_air(col->c[layer])) continue;
+                    int px = x, py = y, pz = layer;
+                    if (staged) vox_death_pose(blow, age, body_height, hero, &px, &py, &pz);
+                    pz += altitude;
+                    int32_t rx = ((actor->x + px) * 65536) + 0x8000 - job.ex;
+                    int32_t ry = ((actor->y + py) * 65536) + 0x8000 - job.ey;
+                    int32_t t = sh2z_mul(rx, job.c) + sh2z_mul(ry, job.s);
+                    int32_t u = sh2z_mul(ry, job.c) - sh2z_mul(rx, job.s);
+                    if (t < job.t_near || t > job.t_far) continue;
+                    int scale = (int)(inv_t[(t - job.t_near) >> INV_STEP] >> 4);
+                    int width = ((scale << fine_x) + 4095) >> 12;
+                    int rows = ((scale << fine_y) + 4095) >> 12;
+                    int left = job.cols / 2 + (((u >> 8) * scale) >> (20 - fine_x)) - width / 2;
+                    int right = left + width;
+                    if (left < 0) left = 0;
+                    if (right > job.cols) right = job.cols;
+                    for (int z = layer; z < col->h && z < hi && z < layer + step; z++) {
+                        if (vox_is_air(col->c[z])) continue;
+                        int altitude = ground + pz + z - layer + 1;
+                        if (altitude <= ground) continue;
+                        unsigned material = staged ?
+                            vox_death_material(blow.style, age, body_height, x, y, z, col->c[z]) : col->c[z];
+                        int top = (job.horizon << fine_y) +
+                                  (((job.eye_h - altitude) * scale) >> (12 - fine_y));
+                        int bottom = top + rows;
+                        if (top < 0) top = 0;
+                        if (bottom > job.rows) bottom = job.rows;
+                        for (int row = top; row < bottom; row++) {
+                            uint8_t colour = material + (row == top ? 7 : 5);
+                            uint8_t *at = pixels + row * STRIDE;
+                            for (int sx = left; sx < right; sx++) {
+                                if (fine_x) at[sx] = colour;
+                                else ((pair_t *)at)[sx] = vox_wtab[colour];
+                            }
                         }
                     }
                 }
             }
         }
     }
+    if (flames) draw_flames(actor, ground, age, 1);
+    if (staged && blow.style == DEATH_SPARK) draw_lightning(actor, ground, body_height, age);
+    if (staged && blow.style == DEATH_ARROW_SHOT) {
+        for (int i = 0; i < 4; i++) {
+            int x = CELL / 2 - blow.dx * (2 + i);
+            int y = CELL / 2 - blow.dy * (2 + i);
+            int z = body_height * 2 / 3;
+            vox_death_pose(blow, age, body_height, hero, &x, &y, &z);
+            if (z >= 0)
+                draw_small_voxel((actor->x + x) * 65536, (actor->y + y) * 65536,
+                                 ground + altitude + z + 1, vox_stone_material + (i == 3 ? 7 : 5));
+        }
+    }
+
+    if (staged && hero &&
+        ((blow.style == DEATH_DAGGER && age >= 12) ||
+         (blow.style == DEATH_CRUSH && age >= 18)))
+        draw_dropped_weapon(actor, ground, blow, age);
 }
 
 static void draw_staged_actor(void) {
@@ -1314,7 +1451,8 @@ static void render_view(uint16_t *fb, int32_t x, int32_t y, sh2z_fx_t s, sh2z_fx
     job.s = s;
     job.c = c;
     lens(flat, pull, res);
-    job.texture_depth = gameplay ? (job.eye_h + 5 * CELL) << 16 : INT32_MAX;
+    job.texture_depth = gameplay ? (job.eye_h + 5 * CELL) << 16 :
+                        graveyard_active ? 48 << 16 : INT32_MAX;
 
     int lit_room = 0, hall = 0;
     job.view_left = job.view_top = 0;
@@ -1377,12 +1515,12 @@ static void render_view(uint16_t *fb, int32_t x, int32_t y, sh2z_fx_t s, sh2z_fx
     MARS_SYS_COMM6 = SECONDARY_GO;
     columns(0);
     while (MARS_SYS_COMM6 == SECONDARY_GO);
-    int show_pieces = !bestiary_active;
+    int show_pieces = !bestiary_active && !graveyard_active;
 #ifdef RENDER_TEST
     if (test_hide_actors) show_pieces = 0;
 #endif
     if (show_pieces) pieces();
-    if (arrival_altitude || death_pose_age >= 0) draw_staged_actor();
+    if (!graveyard_active && (arrival_altitude || death_pose_age >= 0)) draw_staged_actor();
 
     /* Two line offsets per aligned longword. The 112-row modes map
      * consecutive scanlines to the same source row. */
@@ -1407,6 +1545,170 @@ void persp_render_gameplay(uint16_t *fb, int x, int y, uint16_t yaw, int pull, i
     sh2z_fx_t s, c;
     sh2z_sincos(yaw, &s, &c);
     render_view(fb, x << 16, y << 16, s, c, pull, flat, res, 1);
+}
+
+enum { GRAVE_X = MAP_W / 2, GRAVE_Y = 12 };
+
+static int graveyard_height(int x, int y) {
+    int ridge_x = x - (GRAVE_X - 9);
+    int ridge_y = y - 7;
+    int ridge = 16 - ridge_x * ridge_x / 70 - ridge_y * ridge_y / 3;
+    int shoulder_x = x - (GRAVE_X + 15);
+    int shoulder_y = y - 13;
+    int shoulder = 8 - shoulder_x * shoulder_x / 75 - shoulder_y * shoulder_y / 9;
+    int height = ridge > shoulder ? ridge : shoulder;
+    return height > 1 ? height : 1;
+}
+
+void persp_graveyard_begin(void) {
+    enum { GRASS, MEADOW, RISE_NORTH, RISE_SOUTH, RISE_EAST, RISE_WEST,
+           STONE, SLAB, NARROW, FAR_STONE, FAR_SLAB, FAR_NARROW,
+           HERO_LEFT, HERO_STONE, HERO_RIGHT, MODELS };
+    static uint8_t grass_tops[2][CELL * CELL];
+    /* Straight sides, then one voxel inset per layer up each shoulder. */
+    static const uint8_t half_width[] = { 6, 6, 6, 6, 5, 4, 3 };
+
+    /* Reuse the creature model workspace between the death and score screen. */
+    graveyard_active = 1;
+    n_bumped = 0;
+    memset(cells, 0, sizeof cells);
+    memset(bump, 0, MODELS * sizeof bump[0]);
+    for (int model = 0; model < MODELS; model++) {
+        for (int x = 0; x < CELL; x++) for (int y = 0; y < CELL; y++) {
+            vcol_t *col = &bump[model].col[x][y];
+            unsigned grain = (x * 5 + y * 7 + x * y + model * 3) % 23;
+            int moss_patch = (x - 2) * (x - 2) + (y - 4) * (y - 4) < 7;
+            int turf = (model == MEADOW || model == RISE_SOUTH) && moss_patch ?
+                       MT_GREEN : grain < 3 ? MT_DIRT : MT_DIRT2;
+            int rise = (model == RISE_NORTH && y < 4) || (model == RISE_SOUTH && y >= 4) ||
+                       (model == RISE_EAST && x >= 4) || (model == RISE_WEST && x < 4);
+            col->h = 1 + rise;
+            col->c[0] = col->c[1] = MAT(turf);
+            if (model <= MEADOW) grass_tops[model][x * CELL + y] = col->c[0];
+            if (model >= HERO_LEFT) {
+                if (y != 4) continue;
+                int across = (model - HERO_STONE) * CELL + x - CELL / 2;
+                for (unsigned z = 0; z < sizeof half_width; z++) {
+                    int edge = half_width[z];
+                    if (across < -edge || across >= edge) break;
+                    col->c[col->h++] = MAT(across == -edge || across == edge - 1 ?
+                                          MT_STEEL : MT_STONE2);
+                }
+                continue;
+            }
+            if (model < STONE || y < 2 || y > 5) continue;
+
+            int distant = model >= FAR_STONE;
+            int shape = distant ? STONE + model - FAR_STONE : model;
+            if (x >= 1 && x <= 6) col->c[col->h++] = MAT(MT_GROUT);
+            if (y == 2 || y == 5) continue;
+            int inset = shape == NARROW ? 3 : 2;
+            if (x < inset || x >= CELL - inset) continue;
+            int height = shape == SLAB ? 4 : shape == NARROW ? 6 : 7;
+            if (x == inset || x == CELL - 1 - inset) height--;
+            while (col->h < height)
+                col->c[col->h++] = MAT(distant ? MT_PURPLE : grain < 7 ? MT_STONE : MT_STONE2);
+        }
+    }
+
+    for (int y = 0; y < MAP_H; y++) {
+        for (int x = 0; x < MAP_W; x++) {
+            pcell_t *cell = &cells[y][x];
+            int crest_x = x - (GRAVE_X - 10);
+            int crest = 4 + crest_x * crest_x / 130;
+            int far_x = x - (GRAVE_X + 12);
+            int far_crest = 1 + far_x * far_x / 240;
+            int far_hill = y < crest && y >= far_crest;
+            if (y < crest && !far_hill) {
+                cell->light = 1;
+                continue;
+            }
+
+            int height = graveyard_height(x, y);
+            if (far_hill) {
+                height = 12 - far_x * far_x / 150;
+                if (height < 2) height = 2;
+            }
+            int distance = abs(x - GRAVE_X) + abs(y - GRAVE_Y - 2) / 2;
+            int light = 6 - distance / 2;
+            if (light < 1) light = 1;
+            if (far_hill) light = 0;
+            unsigned scatter = (unsigned)(x + y * MAP_W) * 0x9e3779b9u;
+            scatter ^= scatter >> 15;
+            int model = scatter & 1 ? GRASS : MEADOW;
+            if (abs(x - GRAVE_X) <= 1 && y == GRAVE_Y) {
+                model = HERO_STONE + x - GRAVE_X;
+                height = 4;
+            } else if ((scatter >> 24) % 5 < 2 &&
+                       (x != GRAVE_X || y < GRAVE_Y)) {
+                int faint = far_hill || y < GRAVE_Y - 4 || distance > 8;
+                model = (faint ? FAR_STONE : STONE) + (scatter >> 19) % 3;
+            } else if (!far_hill && graveyard_height(x, y - 1) > height) {
+                model = RISE_NORTH;
+            } else if (!far_hill && graveyard_height(x, y + 1) > height) {
+                model = RISE_SOUTH;
+            } else if (!far_hill && graveyard_height(x + 1, y) > height) {
+                model = RISE_EAST;
+            } else if (!far_hill && graveyard_height(x - 1, y) > height) {
+                model = RISE_WEST;
+            }
+
+            cell->m = &bump[model];
+            cell->top = model <= MEADOW ? grass_tops[model] : NULL;
+            cell->distant_top = model <= MEADOW ? MAT(MT_DIRT2) : 0;
+            cell->flat = cell->ground = model <= MEADOW ? height + 1 : DETAIL;
+            cell->lift = height;
+            cell->plinth = MAT(MT_DIRT2);
+            cell->light = model >= HERO_LEFT ? 7 : light;
+        }
+    }
+}
+
+/* Five flowers at the foot of the stone. Fractional voxel placement lets
+ * the blossoms sit under the asterisks when the camera comes to rest. */
+static void graveyard_flowers(int x, int y) {
+    static const int16_t offsets[] = { -1690, -565, -104, 365, 1820 };
+    static const uint8_t petals[] = { 0x36, 0x7f, 0x36 };
+    int32_t world_y = y * 65536 + 16384;
+    uint8_t *pixels = (uint8_t *)(job.fb + FB_PIXELS);
+    for (unsigned i = 0; i < sizeof offsets / sizeof offsets[0]; i++) {
+        int32_t rx = x * 65536 + offsets[i] * 256 - job.ex;
+        int32_t ry = world_y - job.ey;
+        int32_t depth = sh2z_mul(rx, job.c) + sh2z_mul(ry, job.s);
+        if (depth < job.t_near || depth > job.t_far) continue;
+        int scale = (int)(inv_t[(depth - job.t_near) >> INV_STEP] >> 4);
+        if (scale < 6000) continue;
+        int32_t side = sh2z_mul(ry, job.c) - sh2z_mul(rx, job.s);
+        int sx = job.cols / 2 + (((side >> 8) * scale) >> 19);
+        int sy = job.horizon + (((job.eye_h * 256 - 1408) * scale) >> 20);
+        if (sx < 3 || sx + 3 >= job.cols || sy < 1 || sy + 5 >= job.rows) continue;
+        uint8_t *center = pixels + sy * STRIDE + sx;
+        if (scale < 19000) {
+            *center = MAT(MT_PAPER) + 5;
+            continue;
+        }
+        for (int row = 1; row <= 5; row++)
+            center[row * STRIDE + (row >= 4 ? 1 : 0)] = MAT(MT_GREEN) + 7;
+        for (int row = 0; row < 3; row++) {
+            for (int col = 0; col < 7; col++) {
+                if (petals[row] & (1u << col))
+                    center[(row - 1) * STRIDE + col - 3] =
+                        row == 1 && col == 3 ? MAT(MT_CAP) + 7 : MAT(MT_PAPER) + 6;
+            }
+        }
+    }
+}
+
+void persp_graveyard(uint16_t *fb, int travel, int zoom) {
+    sh2z_fx_t s, c;
+    sh2z_sincos((uint16_t)(0xC000 + (256 - travel) * 0x0600 / 256), &s, &c);
+    int x = GRAVE_X * CELL + CELL / 2;
+    int y = GRAVE_Y * CELL + CELL / 2;
+    int32_t aim_x = (x << 16) + (256 - travel) * 1792;
+    int32_t aim_y = (y << 16) + (256 - travel) * 5120 - 3 * 65536 - zoom * 1184;
+    int pull = 55 - zoom * 375 / 256;
+    render_view(fb, aim_x, aim_y, s, c, pull, 0, PERSP_RES_WIDE, 0);
+    graveyard_flowers(x, y);
 }
 
 void persp_bestiary(uint16_t *fb, int kind, uint16_t yaw, int lunge,
@@ -1437,7 +1739,9 @@ void persp_bestiary(uint16_t *fb, int kind, uint16_t yaw, int lunge,
         cells[CY + i][CX].creature_index = 0;
         cells[CY + i][CX].ground = DETAIL;
     }
-    int bloody = kind || blow.style <= DEATH_PIERCE || blow.style == DEATH_SLICES;
+    int bloody = !vox_death_elemental(blow.style) &&
+                 (kind || blow.style <= DEATH_PIERCE || blow.style == DEATH_SLICES ||
+                  vox_death_articulated(blow.style));
     unsigned attack = lunge > 0 ? (lunge == 1 ? 12 : lunge == 3 ? 8 : 4) : 0;
     const vcol_t (*idle_model)[CELL] = kind ? ent_solid[kind] : hero_dressed(attack);
     for (int x = 0; x < CELL; x++) {
@@ -1481,7 +1785,8 @@ void persp_bestiary(uint16_t *fb, int kind, uint16_t yaw, int lunge,
      * fractional voxel so its screen position stays fixed as we orbit. */
     render_view(fb, ((CX * CELL + CELL / 2) << 16) + s * 12,
                 ((CY * CELL + CELL / 2) << 16) - c * 12,
-                s, c, kind && blow.style != DEATH_SLICES ? -265 : -240, 0, PERSP_RES_FINE, 0);
+                s, c, age >= 0 && vox_death_articulated(blow.style) ? -228 :
+                kind && blow.style != DEATH_SLICES ? -265 : -240, 0, PERSP_RES_FINE, 0);
     int x = CX * CELL, y = CY * CELL;
     const vcol_t (*model)[CELL] = death_model(kind, face, blow, age);
     if (age >= 0 && age < release) {

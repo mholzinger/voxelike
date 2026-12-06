@@ -14,6 +14,10 @@
 extern void game_frame(void);
 extern void game_blank(void);
 extern void game_death(death_blow_t blow);
+extern void game_graveyard(void);
+extern void game_graveyard_fade(void);
+extern void game_epitaph_exit(void);
+extern volatile int game_restart_intro;
 extern void game_stairs_depart(void);
 extern void game_stairs_arrive(void);
 
@@ -698,7 +702,9 @@ static const finish_t finishes[] = {
 
 static const finish_t player_deaths[] = {
 	{ "Pummel", DEATH_CRUSH }, { "Split", DEATH_CUT },
-	{ "Horizontal slices", DEATH_SLICES }, { "Claws", DEATH_CLAW },
+	{ "Horizontal slices", DEATH_SLICES }, { "Dagger or fang", DEATH_DAGGER },
+	{ "Spear or horn", DEATH_SPEAR }, { "Arrow hit", DEATH_ARROW_SHOT },
+	{ "Claws", DEATH_CLAW },
 	{ "Piercing hit", DEATH_PIERCE }, { "Life drain", DEATH_DRAIN },
 	{ "Fire", DEATH_FLAME }, { "Ice", DEATH_FROST },
 	{ "Lightning", DEATH_SPARK }, { "Collapse", DEATH_COLLAPSE },
@@ -726,6 +732,7 @@ static void bestiary_frame(void) {
 		blow.dx = ((uint16_t)(preview_death_yaw + 0x2000) & 0x4000) != 0;
 		blow.dy = !blow.dx;
 		age = (int)(now - preview_death) - 10;
+		if(!preview_kind && age >= 0) age = vox_hero_death_age(age);
 		int release = preview_kind ? vox_enemy_pose_ticks(blow.style) : vox_hero_death_ticks(blow.style);
 		if(age >= release + 40) {
 			preview_death = 0;
@@ -1012,6 +1019,9 @@ static int command_key(void) {
 #endif
 	for(;;) {
 		input_t in = poll(game_frame);   /* which also takes in Rogue's screen */
+#if defined(PERSP) && defined(GRAVEYARD_CAPTURE)
+		if(in.pressed & SEGA_CTRL_Z) game_graveyard();
+#endif
 		if(in.tap) pending = in.tap;
 
 		if(deferred_pickup.slot && !vox_hero_busy) {
@@ -1170,13 +1180,16 @@ int plat_getkey(void) {
 	/* Rogue's score prompt follows the tombstone on the main screen. */
 	if(contains(last, MAP_W, "[Press return")) {
 		if(dying) {
+			game_graveyard();
 			show_headstone(scr);
+			game_graveyard_fade();
 			sfx(SFX_DEATH);
 			prev_pad = MARS_SYS_COMM8;
 #ifdef BOT
 			wait_any(game_blank, 120);
 #else
 			while(!(poll(game_blank).pressed & SEGA_CTRL_START));
+			game_epitaph_exit();
 #endif
 			death_acknowledged = 1;
 		} else {
@@ -1219,10 +1232,11 @@ extern char stext[], sdata[];
  * Rogue keeps its whole game in globals, so this is what gives it a fresh
  * one. This code and the boot code it jumps to are not disturbed by the
  * copy: one runs from ROM, the other is rewritten with the same bytes. */
-static void restart(void) {
+static void restart(int from_epitaph) {
 	const volatile uint8_t *src = (const volatile uint8_t *)(0x02000000 + (uint32_t)stext);
 	volatile uint8_t *dst = (volatile uint8_t *)0x06000000;
 	for(uint32_t n = (uint32_t)sdata; n; n--) *dst++ = *src++;
+	if(from_epitaph) game_restart_intro = 2;
 	((void (*)(void))0x06000240)();   /* primary SH-2 entry */
 }
 
@@ -1243,6 +1257,6 @@ void plat_exit(int status) {
 
 	text_begin();
 	text_commit();
-	restart();
+	restart(death_acknowledged);
 	for(;;);
 }

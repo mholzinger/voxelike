@@ -79,7 +79,7 @@ static void build_models(void) {
              * around them into the pit their cell is sunk into. */
             int step = lx >> 1;
             col_set(&vox_models[M_STAIRS].col[lx][ly], STAIR_DROP + 1 - step,
-                    (step & 1) ? MAT(MT_STAIR) : MAT(MT_CAP));
+                    (step & 1) ? MAT(MT_STAIR) : MAT(MT_BRICKA));
         }
     }
 

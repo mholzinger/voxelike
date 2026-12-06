@@ -463,8 +463,10 @@ death_style(char killer)
         case 'O': return DEATH_CUT;
         case 'H': return DEATH_SLICES;
         case 'T': case 'Y': return DEATH_CRUSH;
-        case 'F': case 'R': case 'S': case 'U':
-        case 'a': case 'd': return DEATH_PIERCE;
+        case 'S': return DEATH_DAGGER; /* fang jab */
+        case 'U': return DEATH_SPEAR;  /* horn thrust */
+        case 'a': return DEATH_ARROW_SHOT;
+        case 'F': case 'R': case 'd': return DEATH_PIERCE;
         case 'W': case 'V': return DEATH_DRAIN;
         case 'h': case 's': return DEATH_COLLAPSE;
         default: return killer >= 'A' && killer <= 'Z' ? DEATH_CLAW : DEATH_COLLAPSE;

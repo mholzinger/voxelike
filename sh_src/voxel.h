@@ -113,8 +113,23 @@ void vox_preview_begin(int kind, int face, int x, int y, death_blow_t blow,
 void vox_preview_end(void);
 int vox_enemy_pose_ticks(death_style_t style);
 int vox_hero_death_ticks(death_style_t style);
+
+/* Convert between real vblanks and the hero's post-impact animation clock. */
+enum { VOX_HERO_DEATH_RATE = 85 };
+static inline int vox_hero_death_age(int elapsed) {
+    return elapsed * VOX_HERO_DEATH_RATE / 100;
+}
+
+static inline int vox_hero_death_duration(int ticks) {
+    return (ticks * 100 + VOX_HERO_DEATH_RATE - 1) / VOX_HERO_DEATH_RATE;
+}
 int vox_body_height(const vcol_t model[CELL][CELL]);
-void vox_death_pose(death_blow_t blow, int age, int cut, int *x, int *y, int *z);
+int vox_death_articulated(death_style_t style);
+int vox_death_elemental(death_style_t style);
+unsigned vox_death_material(death_style_t style, int age, int height,
+                            int x, int y, int z, unsigned material);
+int vox_death_face(death_style_t style, int age, int face);
+void vox_death_pose(death_blow_t blow, int age, int height, int hero, int *x, int *y, int *z);
 void vox_hero_pool_pop(void);
 void vox_hero_spatter(death_blow_t blow);
 
@@ -136,5 +151,6 @@ void vox_forget(void);
 /* Light the 32X picture from black to full brightness. */
 #define VOX_FULL_LIGHT 16
 void vox_palette(int light);
+void vox_graveyard_palette(int light);
 
 #endif

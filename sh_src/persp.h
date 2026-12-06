@@ -40,6 +40,8 @@ void persp_stair_hop(int sink, int offset, int hop);
 void persp_arrival_hero(int altitude);
 void persp_bestiary(uint16_t *fb, int kind, uint16_t yaw, int lunge, death_blow_t blow, int age);
 void persp_bestiary_end(void);
+void persp_graveyard_begin(void);
+void persp_graveyard(uint16_t *fb, int travel, int zoom);
 
 /* Tint the existing floor surface during the hero’s death shot. */
 void persp_death_pool(int cx, int cy, unsigned age);

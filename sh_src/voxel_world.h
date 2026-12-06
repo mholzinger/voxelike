@@ -33,6 +33,7 @@ extern uint16_t vox_wtab[256];             /* CRAM index -> doubled pixel word *
 extern const uint8_t vox_shadow_material;
 extern const uint8_t vox_stone_material;
 extern const uint8_t vox_blood_material;
+extern const uint8_t vox_flame_materials[3];
 extern const uint8_t vox_front_shade[8];   /* shade of a side under a top's light */
 int vox_stair_at(int cx, int cy);
 /* The box of cells whose terrain has changed since this was last asked, as

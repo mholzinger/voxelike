@@ -5,14 +5,14 @@
 STONE      15 16 20   A
 STONE2     19 20 24   S
 GROUT       9 10 13   a
-BRICKA     23 11  8   -
-BRICKB     18  9  7   -
+BRICKA     22 22 20   v
+BRICKB     14 14 13   -
 CAP        25 21 16   t
 WOOD       20 13  6   n
 DIRT       14 11  8   -
 DIRT2      11  9  7   -
 GOLD       31 26  6   Y
-STAIR      24 20 15   T
+STAIR      19 19 17   T
 SHADOW      4  3  6   k
 HAIR       21 10  3   h
 SKIN       31 23 17   s

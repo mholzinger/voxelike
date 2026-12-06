@@ -55,6 +55,11 @@ SHSS    = $(wildcard sh_src/*.s)
 SHCS    = $(wildcard sh_src/*.c)
 SHOBJS  = $(SHSS:.s=.o) $(SHCS:.c=.o)
 
+ifdef GRAVEYARD_CAPTURE
+SHSS := $(filter-out sh_src/graveyard_data.s,$(SHSS))
+SHCCFLAGS += -DGRAVEYARD_CAPTURE
+endif
+
 # Rogue 5.4.4 (vendored, unmodified) and the layer that stands in for Unix.
 # Old C, so its own dialect and no LTO; -w because the 1980s code is noisy.
 RGCS    = $(wildcard rogue/*.c)
@@ -182,7 +187,7 @@ endif
 endif
 .DEFAULT_GOAL := all
 BOTSTAMP := $(ROMDIR)/.bot-$(if $(BOT),on,off)$(if $(RENDER_TEST),-test$(RENDER_TEST))$(if $(SNAP),-snap$(SNAP))$(if $(TAG),-tag$(TAG))
-PERSPSTAMP := $(ROMDIR)/.persp-$(if $(PERSP),$(PERSP),off)-runtime-camera$(if $(FULL_VIEW),-full)$(if $(FOLD_CHECK),-foldcheck)$(if $(RENDER_TEST),-test$(RENDER_TEST))$(if $(RES),-res$(RES))$(if $(STATS),-stats)$(if $(BENCH),-bench$(BENCH))$(if $(ARMOR),-armor$(ARMOR))$(if $(WEAPON),-weapon$(WEAPON))$(if $(POLY),-poly$(POLY))$(if $(SEGA_STILL),-sega$(SEGA_STILL))$(if $(POLY_OFF),-off$(POLY_OFF))$(if $(POLY_PROF),-prof)$(if $(SNAP),-snap$(SNAP))$(if $(TAG),-tag$(TAG))$(if $(HALL_NEAR),-hallnear)$(if $(TERRAIN_ROM),-terrainrom)$(if $(FRINGE_ALL),-fringeall)$(if $(HALL_REACH),-reach$(HALL_REACH))$(if $(HALL_POLY),-hallpoly$(HALL_POLY))$(if $(POLYBENCH),-polybench$(POLYBENCH)-$(EYE)-$(COUNT)-$(ACTORS)-$(SPLIT)-$(SOFT)-$(SHATTER)-$(TEX))
+PERSPSTAMP := $(ROMDIR)/.persp-$(if $(PERSP),$(PERSP),off)-runtime-camera$(if $(GRAVEYARD_CAPTURE),-graveyard-capture)$(if $(FULL_VIEW),-full)$(if $(FOLD_CHECK),-foldcheck)$(if $(RENDER_TEST),-test$(RENDER_TEST))$(if $(RES),-res$(RES))$(if $(STATS),-stats)$(if $(BENCH),-bench$(BENCH))$(if $(ARMOR),-armor$(ARMOR))$(if $(WEAPON),-weapon$(WEAPON))$(if $(POLY),-poly$(POLY))$(if $(SEGA_STILL),-sega$(SEGA_STILL))$(if $(POLY_OFF),-off$(POLY_OFF))$(if $(POLY_PROF),-prof)$(if $(SNAP),-snap$(SNAP))$(if $(TAG),-tag$(TAG))$(if $(HALL_NEAR),-hallnear)$(if $(TERRAIN_ROM),-terrainrom)$(if $(FRINGE_ALL),-fringeall)$(if $(HALL_REACH),-reach$(HALL_REACH))$(if $(HALL_POLY),-hallpoly$(HALL_POLY))$(if $(POLYBENCH),-polybench$(POLYBENCH)-$(EYE)-$(COUNT)-$(ACTORS)-$(SPLIT)-$(SOFT)-$(SHATTER)-$(TEX))
 # File times here are whole seconds. A stamp waits one out before it is
 # made, so that it is strictly newer than everything the last build left,
 # and everything that depends on the kind of build is made again.
@@ -323,6 +328,13 @@ sh_src/splash_frames.h: tools/bake_splash.py md_src/font.s
 	@python3 tools/bake_splash.py md_src/font.s $@
 
 sh_src/splash.o: sh_src/splash_frames.h
+sh_src/graveyard_data.o: models/graveyard.frames
+
+sh_src/text_font.h: tools/bake_text_font.py md_src/font.s
+	@echo "BAKE $@"
+	@python3 tools/bake_text_font.py md_src/font.s $@
+
+sh_src/text.o: sh_src/text_font.h
 
 # mars_start.s embeds the 68K program
 sh_src/mars_start.o: $(MDTARGET).bin
@@ -375,6 +387,6 @@ clean:
 	rm -f $(MDOBJS) $(SHOBJS) $(MDOBJS:.o=.d) $(SHOBJS:.o=.d)
 	rm -f $(MDTARGET).bin $(MDTARGET).elf $(MDTARGET).lst
 	rm -f $(TARGET).32x $(TARGET).elf $(TARGET).lst
-	rm -f sh_src/baked.h sh_src/baked_terrain.h sh_src/version.h sh_src/splash_frames.h
+	rm -f sh_src/baked.h sh_src/baked_terrain.h sh_src/version.h sh_src/splash_frames.h sh_src/text_font.h
 
 -include $(MDOBJS:.o=.d) $(SHOBJS:.o=.d)
