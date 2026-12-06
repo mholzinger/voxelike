@@ -321,7 +321,7 @@ sh_src/baked3d.h: models/materials.txt models/creatures.txt models/gear.txt tool
 	@echo "BAKE $@"
 	@python3 tools/bake_models.py --solid $@
 
-sh_src/persp.o: sh_src/baked3d.h
+sh_src/persp.o: sh_src/baked3d.h sh_src/baked.h
 
 sh_src/splash_frames.h: tools/bake_splash.py md_src/font.s
 	@echo "BAKE $@"
