@@ -38,7 +38,7 @@ void persp_test_actors(int visible);
 void persp_stair_hop(int sink, int offset, int hop);
 /* Negative hides the hero, zero places him on the floor. */
 void persp_arrival_hero(int altitude);
-void persp_bestiary(uint16_t *fb, int kind, uint16_t yaw, int lunge, death_blow_t blow, int age);
+void persp_bestiary(uint16_t *fb, int kind, uint16_t yaw, unsigned pose, int zoom, death_blow_t blow, int age);
 void persp_bestiary_end(void);
 void persp_graveyard_begin(void);
 void persp_graveyard(uint16_t *fb, int travel, int zoom);

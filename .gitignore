@@ -10,3 +10,6 @@ sh_src/version.h
 sh_src/splash_frames.h
 __pycache__/
 sh_src/text_font.h
+
+# Local reference archives
+/srcref/

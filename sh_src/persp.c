@@ -47,7 +47,7 @@ static const uint16_t focal_step[17] = { 128, 156, 190, 232, 283, 346, 421, 514,
 #define FB_PIXELS 0x100                    /* after the line table */
 /* Creatures the rays can draw at once: each has a model of its own, a
  * kilobyte. With POLY the rays draw only the hero's arrival and the
- * bestiary, where there are never many, and the polygons have the room
+ * other scripted scenes, leaving the polygons enough room
  * for their own tables. */
 #ifdef POLY
 #define MAX_BUMPS 16
@@ -94,7 +94,16 @@ pcell_t persp_cells[MAP_H][MAP_W];
 
 /* A cell with a creature in it gets a model of its own: the terrain's, with
  * the creature's voxel columns standing on it. */
-static vmodel_t bump[MAX_BUMPS];
+/* The Bestiary borrows the dungeon's temporary model storage. Only
+ * the plinth and the forward lunge tile need to survive alongside debris. */
+static union {
+    vmodel_t dungeon[MAX_BUMPS];
+    struct {
+        vmodel_t stage[2];
+        vox_part_t debris[VOX_PREVIEW_PARTS];
+    } book;
+} scratch;
+typedef char book_fits_scratch[sizeof scratch.book <= sizeof scratch.dungeon ? 1 : -1];
 static uint8_t creature_layers[MAX_BUMPS][CELL][CELL];
 static struct { uint8_t cx, cy; } bumped[MAX_BUMPS];
 static int n_bumped;
@@ -259,12 +268,12 @@ void persp_sync(int terrain_changed) {
 static vmodel_t *bump_for(int cx, int cy) {
     if ((unsigned)cx >= MAP_W || (unsigned)cy >= MAP_H) return 0;
     for (int i = 0; i < n_bumped; i++) {
-        if (bumped[i].cx == cx && bumped[i].cy == cy) return &bump[i];
+        if (bumped[i].cx == cx && bumped[i].cy == cy) return &scratch.dungeon[i];
     }
     unsigned h = model_flat[vox_tile[cy][cx]];
     if (cells[cy][cx].flat == 0 || (h != DETAIL && h > 3) || n_bumped == MAX_BUMPS) return 0;
 
-    vmodel_t *m = &bump[n_bumped];
+    vmodel_t *m = &scratch.dungeon[n_bumped];
     bumped[n_bumped].cx = (uint8_t)cx;
     bumped[n_bumped].cy = (uint8_t)cy;
     n_bumped++;
@@ -290,6 +299,16 @@ static const vcol_t (*hero_weapon(void))[CELL] {
     return (unsigned)vox_hero_weapon < 9 ? gear_solid[held_of[vox_hero_weapon]] : 0;
 }
 
+/* The same pose index selects both the colours and the occlusion runs. */
+static unsigned monster_model(unsigned kind, unsigned remaining) {
+    if (remaining <= 2 || !attack_base[kind]) return kind;
+    return attack_base[kind] + (remaining >= 10 ? 0 : remaining >= 6 ? 1 : 2);
+}
+
+#ifdef POLY
+static poly_runs_t hero_runs[CELL * CELL];
+#endif
+
 /* Add the equipped weapon wherever it stands clear of the armor. */
 static const vcol_t (*hero_dressed(unsigned attack))[CELL] {
     static vcol_t made[CELL][CELL];
@@ -314,7 +333,11 @@ static const vcol_t (*hero_dressed(unsigned attack))[CELL] {
                     unsigned material = weapon_col->c[z];
                     if (vox_is_air(material)) continue;
                     if (pose) {
-                        int shaft = z - 5;
+                        /* The two swords rest point-down. Turn their tips
+                         * upward at the high point of the salute. */
+                        if (attack == VOX_SHOW && (weapon == 1 || weapon == 5))
+                            pz = 12 - z;
+                        int shaft = pz - 5;
                         int tilt = pose->tilt < 0 ? -pose->tilt : pose->tilt;
                         px += pose->across;
                         py += pose->forward + shaft * pose->tilt / 4;
@@ -330,12 +353,26 @@ static const vcol_t (*hero_dressed(unsigned attack))[CELL] {
             }
         }
     }
+#ifdef POLY
+    /* Rebuild only when the equipment or attack pose changes. */
+    for (int x = 0; x < CELL; x++)
+        for (int y = 0; y < CELL; y++)
+            poly_column_runs(hero_runs[x * CELL + y], &made[x][y]);
+#endif
     return (const vcol_t (*)[CELL])made;
 }
 
-const vcol_t (*persp_creature_model(const vox_creature_t *c))[CELL] {
-    return c->kind ? ent_solid[c->kind] : hero_dressed(c->attack);
+#ifdef POLY
+const vcol_t (*persp_creature_model(const vox_creature_t *c, const poly_runs_t **runs))[CELL] {
+    if (c->kind) {
+        unsigned index = monster_model(c->kind, c->attack);
+        *runs = ent_runs[index];
+        return ent_solid[index];
+    }
+    *runs = (const poly_runs_t *)hero_runs;
+    return hero_dressed(c->attack);
 }
+#endif
 
 static int has_body_voxel(const vcol_t *column, int z) {
     return z >= 0 && z < column->h && !vox_is_air(column->c[z]);
@@ -504,7 +541,7 @@ static void place_creatures(int hero_buried, int stair, int offset, int hop) {
             feet = vox_lift[cy][cx] + ground->col[x & 7][y & 7].h + c.z;
             if (stair) feet -= hero_buried;
         }
-        const vcol_t (*model)[CELL] = c.kind ? ent_solid[c.kind] : hero_dressed(c.attack);
+        const vcol_t (*model)[CELL] = c.kind ? ent_solid[monster_model(c.kind, c.attack)] : hero_dressed(c.attack);
         for (int fx = 0; fx < CELL; fx++) {
             for (int fy = 0; fy < CELL; fy++) {
                 const vcol_t *src = vox_model_column(model, c.face, fx, fy);
@@ -523,7 +560,7 @@ static void place_creatures(int hero_buried, int stair, int offset, int hop) {
                 for (int z = 0; z < gap; z++) {
                     dst->c[dst->h++] = VOX_AIR_GAP;
                 }
-                mark_creature_column(cell, (unsigned)(m - bump), wx & 7, wy & 7, base, dst->h);
+                mark_creature_column(cell, (unsigned)(m - scratch.dungeon), wx & 7, wy & 7, base, dst->h);
                 for (int z = buried; z < src->h && dst->h < COL_MAXH; z++) {
                     unsigned material = src->c[z];
                     dst->c[dst->h++] = c.flash && !vox_is_air(material) ? (uint8_t)(c.flash & ~7) : material;
@@ -1094,6 +1131,16 @@ void persp_secondary(void) {
     MARS_SYS_COMM6 = 0;
 }
 
+/* Staged actors, arrows and debris overlay either a packed ray buffer
+ * or a Bestiary frame with one VDP fill page per row. The visible
+ * width stays at 320 bytes in both layouts. */
+static inline int effect_stride(void) {
+#ifdef POLY
+    if (bestiary_active) return 2 * POLY_ROW_WORDS;
+#endif
+    return STRIDE;
+}
+
 /* Loose voxels are too few and too brief to give the rays something to
  * hit. Each is put where the camera sees it, over the finished picture; one
  * that should be behind a wall shows through it for the moment it lasts. */
@@ -1113,19 +1160,19 @@ static void pieces(void) {
         int row = (job.horizon << fine_y) + (((job.eye_h * 16 - pz) * scale) >> (16 - fine_y));
         if ((unsigned)col >= (unsigned)job.cols || (unsigned)row >= (unsigned)job.rows) continue;
         int x = fine_x ? col & ~1 : col * 2;
-        uint8_t *at = (uint8_t *)(job.fb + FB_PIXELS) + row * STRIDE + x;
+        uint8_t *at = (uint8_t *)(job.fb + FB_PIXELS) + row * effect_stride() + x;
         if (piece == 2) {
             /* Larger pieces keep a lit top and a darker side as they fall. */
             unsigned material = colour & ~7u;
             int rows = fine_y ? 4 : 2;
             for (int dy = 0; dy < rows && row + dy < job.rows; dy++) {
-                *(pair_t *)(at + dy * STRIDE) = vox_wtab[material + (dy < rows / 2 ? 7 : 6)];
+                *(pair_t *)(at + dy * effect_stride()) = vox_wtab[material + (dy < rows / 2 ? 7 : 6)];
                 if (x + 2 < STRIDE)
-                    *(pair_t *)(at + dy * STRIDE + 2) = vox_wtab[material + (dy < rows / 2 ? 6 : 4)];
+                    *(pair_t *)(at + dy * effect_stride() + 2) = vox_wtab[material + (dy < rows / 2 ? 6 : 4)];
             }
         } else {
             *(pair_t *)at = vox_wtab[colour];
-            if (fine_y && row + 1 < job.rows) *(pair_t *)(at + STRIDE) = vox_wtab[colour];
+            if (fine_y && row + 1 < job.rows) *(pair_t *)(at + effect_stride()) = vox_wtab[colour];
         }
     }
 }
@@ -1145,9 +1192,9 @@ static void draw_effect_voxel(int32_t x, int32_t y, int z, unsigned color, int b
     int pairs = fine_x ? (job.cols + 1) / 2 : job.cols;
     if (col < 0 || col >= job.cols || pair_col + width > pairs ||
         row < 0 || row + height > job.rows) return;
-    uint8_t *pixel = (uint8_t *)(job.fb + FB_PIXELS) + row * STRIDE;
+    uint8_t *pixel = (uint8_t *)(job.fb + FB_PIXELS) + row * effect_stride();
     for (int dy = 0; dy < height; dy++) {
-        pair_t *line = (pair_t *)(pixel + dy * STRIDE);
+        pair_t *line = (pair_t *)(pixel + dy * effect_stride());
         line[pair_col] = vox_wtab[color];
         if (block) line[pair_col + 1] = vox_wtab[color - 2];
     }
@@ -1303,7 +1350,7 @@ static void draw_actor_pose(const vox_creature_t *actor, const vcol_t model[CELL
                         if (bottom > job.rows) bottom = job.rows;
                         for (int row = top; row < bottom; row++) {
                             uint8_t colour = material + (row == top ? 7 : 5);
-                            uint8_t *at = pixels + row * STRIDE;
+                            uint8_t *at = pixels + row * effect_stride();
                             for (int sx = left; sx < right; sx++) {
                                 if (fine_x) at[sx] = colour;
                                 else ((pair_t *)at)[sx] = vox_wtab[colour];
@@ -1446,11 +1493,21 @@ static void lens(int flat, int pull, int res) {
 #define HALL_BEHIND (HALL_POLY ? 3 : HALL_REACH)
 #define HALL_ACROSS (HALL_POLY ? 11 : HALL_REACH)
 
-static void render_view(uint16_t *fb, int32_t x, int32_t y, sh2z_fx_t s, sh2z_fx_t c,
-                        int pull, int flat, int res, int gameplay) {
+static void set_camera(uint16_t *fb, int32_t x, int32_t y, sh2z_fx_t s, sh2z_fx_t c,
+                       int pull, int flat, int res) {
     job.s = s;
     job.c = c;
     lens(flat, pull, res);
+    /* Forward is (c, s) on the ground, right is (-s, c). The eye is as far
+     * back as it is high. */
+    job.ex = x - c * job.eye_h;
+    job.ey = y - s * job.eye_h;
+    job.fb = fb;
+}
+
+static void render_view(uint16_t *fb, int32_t x, int32_t y, sh2z_fx_t s, sh2z_fx_t c,
+                        int pull, int flat, int res, int gameplay) {
+    set_camera(fb, x, y, s, c, pull, flat, res);
     job.texture_depth = gameplay ? (job.eye_h + 5 * CELL) << 16 :
                         graveyard_active ? 48 << 16 : INT32_MAX;
 
@@ -1497,12 +1554,6 @@ static void render_view(uint16_t *fb, int32_t x, int32_t y, sh2z_fx_t s, sh2z_fx
         if (room[3] + ROOM_BORDER + 1 < MAP_H) job.view_bottom = room[3] + ROOM_BORDER + 1;
     }
 #endif
-
-    /* Forward is (c, s) on the ground, right is (-s, c). The eye is as far
-     * back as it is high. */
-    job.ex = x - c * job.eye_h;
-    job.ey = y - s * job.eye_h;
-    job.fb = fb;
 
 #ifdef POLY
     /* The hero's lit room is drawn as polygons. Everything else, and a
@@ -1572,10 +1623,10 @@ void persp_graveyard_begin(void) {
     graveyard_active = 1;
     n_bumped = 0;
     memset(cells, 0, sizeof cells);
-    memset(bump, 0, MODELS * sizeof bump[0]);
+    memset(scratch.dungeon, 0, MODELS * sizeof scratch.dungeon[0]);
     for (int model = 0; model < MODELS; model++) {
         for (int x = 0; x < CELL; x++) for (int y = 0; y < CELL; y++) {
-            vcol_t *col = &bump[model].col[x][y];
+            vcol_t *col = &scratch.dungeon[model].col[x][y];
             unsigned grain = (x * 5 + y * 7 + x * y + model * 3) % 23;
             int moss_patch = (x - 2) * (x - 2) + (y - 4) * (y - 4) < 7;
             int turf = (model == MEADOW || model == RISE_SOUTH) && moss_patch ?
@@ -1653,7 +1704,7 @@ void persp_graveyard_begin(void) {
                 model = RISE_WEST;
             }
 
-            cell->m = &bump[model];
+            cell->m = &scratch.dungeon[model];
             cell->top = model <= MEADOW ? grass_tops[model] : NULL;
             cell->distant_top = model <= MEADOW ? MAT(MT_DIRT2) : 0;
             cell->flat = cell->ground = model <= MEADOW ? height + 1 : DETAIL;
@@ -1711,12 +1762,13 @@ void persp_graveyard(uint16_t *fb, int travel, int zoom) {
     graveyard_flowers(x, y);
 }
 
-void persp_bestiary(uint16_t *fb, int kind, uint16_t yaw, int lunge,
+void persp_bestiary(uint16_t *fb, int kind, uint16_t yaw, unsigned pose, int zoom,
                     death_blow_t blow, int age) {
     enum { CX = MAP_W / 2, CY = MAP_H / 2 };
     if (!bestiary_active) {
         bestiary_active = 1;
         n_bumped = 0;
+#ifndef POLY
         memset(cells, 0, sizeof cells);
         for (int y = 0; y < MAP_H; y++) {
             for (int x = 0; x < MAP_W; x++) {
@@ -1729,24 +1781,28 @@ void persp_bestiary(uint16_t *fb, int kind, uint16_t yaw, int lunge,
         }
         for (int i = 0; i < 2; i++) {
             pcell_t *pc = &cells[CY + i][CX];
-            pc->m = &bump[i];
+            pc->m = &scratch.book.stage[i];
             pc->flat = DETAIL;
             pc->light = 7;
         }
+#endif
     }
-    memset(bump, 0, 2 * sizeof bump[0]);
+#ifdef POLY
+    memset(&scratch.book.stage[0], 0, sizeof scratch.book.stage[0]);
+#else
+    memset(scratch.book.stage, 0, 2 * sizeof scratch.book.stage[0]);
     for (int i = 0; i < 2; i++) {
         cells[CY + i][CX].creature_index = 0;
         cells[CY + i][CX].ground = DETAIL;
     }
+#endif
     int bloody = !vox_death_elemental(blow.style) &&
                  (kind || blow.style <= DEATH_PIERCE || blow.style == DEATH_SLICES ||
                   vox_death_articulated(blow.style));
-    unsigned attack = lunge > 0 ? (lunge == 1 ? 12 : lunge == 3 ? 8 : 4) : 0;
-    const vcol_t (*idle_model)[CELL] = kind ? ent_solid[kind] : hero_dressed(attack);
+    int lunge = pose == 12 ? 1 : pose == 8 ? 3 : pose == 4 ? 2 : 0;
     for (int x = 0; x < CELL; x++) {
         for (int y = 0; y < CELL; y++) {
-            vcol_t *base = &bump[0].col[x][y];
+            vcol_t *base = &scratch.book.stage[0].col[x][y];
             int corner = (x == 0 || x == CELL - 1) && (y == 0 || y == CELL - 1);
             if (!corner) {
                 base->h = 1;
@@ -1759,17 +1815,19 @@ void persp_bestiary(uint16_t *fb, int kind, uint16_t yaw, int lunge,
     int face = !kind && age >= -10 && !blow.dx ? 1 : 0;
     int release = kind ? vox_enemy_pose_ticks(blow.style) : vox_hero_death_ticks(blow.style);
     if (age >= release - 9 && age < release && blow.style == DEATH_CRUSH) {
-        vcol_t *bubble = &bump[0].col[CELL / 2][CELL / 2];
+        vcol_t *bubble = &scratch.book.stage[0].col[CELL / 2][CELL / 2];
         int height = age < release - 5 ? 1 : 2;
         while (height-- > 0) bubble->c[bubble->h++] = vox_blood_material;
     }
+#ifndef POLY
+    const vcol_t (*idle_model)[CELL] = kind ? ent_solid[monster_model(kind, pose)] : hero_dressed(pose);
     if (age < 0) {
         for (int x = 0; x < CELL; x++) {
             for (int y = 0; y < CELL; y++) {
                 const vcol_t *src = vox_model_column(idle_model, face, x, y);
                 if (!src->h) continue;
                 int forward = y + lunge;
-                vcol_t *dst = &bump[forward / CELL].col[x][forward % CELL];
+                vcol_t *dst = &scratch.book.stage[forward / CELL].col[x][forward % CELL];
                 int tile = forward / CELL, row = forward % CELL;
                 int base = dst->h;
                 if (!base && forward >= CELL) dst->c[dst->h++] = VOX_AIR_GAP;
@@ -1779,15 +1837,26 @@ void persp_bestiary(uint16_t *fb, int kind, uint16_t yaw, int lunge,
             }
         }
     }
+#endif
     sh2z_fx_t s, c;
     sh2z_sincos(yaw, &s, &c);
     /* Pan the plinth into the right pane in camera space. Keep the
      * fractional voxel so its screen position stays fixed as we orbit. */
-    render_view(fb, ((CX * CELL + CELL / 2) << 16) + s * 12,
-                ((CY * CELL + CELL / 2) << 16) - c * 12,
-                s, c, age >= 0 && vox_death_articulated(blow.style) ? -228 :
-                kind && blow.style != DEATH_SLICES ? -265 : -240, 0, PERSP_RES_FINE, 0);
+    /* Full screen leaves room to centre the taller wind-ups above
+     * the plinth. Aim three voxels beyond it to lower it in frame. */
+    int pan = zoom ? 0 : 12, ahead = zoom && age < 0 ? 3 : 0;
     int x = CX * CELL, y = CY * CELL;
+    int32_t tx = ((x + CELL / 2) << 16) + s * pan + c * ahead;
+    int32_t ty = ((y + CELL / 2) << 16) - c * pan + s * ahead;
+    int pull = age >= 0 && vox_death_articulated(blow.style) ? -228 :
+               zoom ? -273 : kind && blow.style != DEATH_SLICES ? -265 : -240;
+#ifdef POLY
+    set_camera(fb, tx, ty, s, c, pull, 0, PERSP_RES_FINE);
+    vox_creature_t preview = { .x = x, .y = y + lunge, .kind = kind, .face = face, .attack = pose };
+    poly_bestiary(&scratch.book.stage[0], CX, CY, zoom, age < 0 ? &preview : 0);
+#else
+    render_view(fb, tx, ty, s, c, pull, 0, PERSP_RES_FINE, 0);
+#endif
     const vcol_t (*model)[CELL] = death_model(kind, face, blow, age);
     if (age >= 0 && age < release) {
         vox_creature_t actor = { .x = x, .y = y, .kind = kind, .face = face };
@@ -1797,7 +1866,7 @@ void persp_bestiary(uint16_t *fb, int kind, uint16_t yaw, int lunge,
         (blow.style == DEATH_ARROW_SHOT || blow.style == DEATH_ARROW))
         persp_defeat_arrow(x + CELL / 2 - blow.dx * 9, y + CELL / 2 - blow.dy * 9,
                            x + CELL / 2, y + CELL / 2, (age + 9) * 32);
-    vox_preview_begin(kind, face, x, y, blow, model, age);
+    vox_preview_begin(kind, face, x, y, blow, model, age, scratch.book.debris);
     if (age >= 0) pieces();
     vox_preview_end();
 }

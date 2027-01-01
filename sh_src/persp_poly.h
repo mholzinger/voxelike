@@ -52,21 +52,26 @@ extern pcell_t persp_cells[MAP_H][MAP_W];
  * that shows on the row. */
 extern uint32_t persp_rows[2 * VIEW_H];
 
+#ifdef POLY
+#include "poly_columns.h"
 /* A creature's voxel columns as it is this frame: the hero in what he
  * wears and holds, anything else as baked. Primary SH-2 only: the hero's
  * is made up in one buffer. */
-const vcol_t (*persp_creature_model(const vox_creature_t *c))[CELL];
+const vcol_t (*persp_creature_model(const vox_creature_t *c, const poly_runs_t **runs))[CELL];
+#endif
 /* A timing build is drawing this frame without creatures. */
 int persp_actors_hidden(void);
 
 #ifdef POLY
 /* make POLY=1: the hero's lit room as flat polygons. POLY=2: its floor and
  * the tops of its walls in the bitmaps the rays give them. See poly.c. */
+#define POLY_ROW_WORDS 256                 /* VDP fill page per scanline */
 #define POLY_GO 3                          /* COMM6: the secondary's half of a polygon frame */
 void poly_init(void);
 /* Draw the frame persp_job describes. Zero if it cannot, having drawn
  * nothing, and the rays should. */
 int poly_frame(void);
+void poly_bestiary(const vmodel_t *plinth, int cx, int cy, int zoom, const vox_creature_t *actor);
 void poly_secondary(void);
 #endif
 

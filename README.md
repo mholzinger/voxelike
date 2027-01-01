@@ -37,13 +37,14 @@ make deploy     # scp to a MiSTer (MISTER=root@host)
 make ship       # release what is on development: shows it, asks, pushes main
 ```
 
-Releases: every push to `main` is one. `.github/workflows/build.yml` builds
-the ROM with the prebuilt Marsdev toolchain, names it with `VERSION` and the
-next number after the newest tag (`0.1.0-alpha.3`), and publishes it with
-the commits since the last release as its notes. A push to `development` is
-built the same way and kept as a workflow artifact, not released. `make
-ship` is the way to push to `main`: it lists what would go out and the
-number it would get, asks, and then moves `main` up to `development`.
+Run `make ship` from `development` to review the next release and
+advance `main`. GitHub Actions builds both the regular game and the
+unlocked Bestiary with the prebuilt Marsdev toolchain. The version
+combines `VERSION` with the next tag number. Add notes in
+`release-notes/<version>.md` or the workflow uses the commit log.
+GitHub gets both ROMs and their checksums. The itch.io channel gets
+the regular game when publishing is configured. Development builds
+are available as workflow artifacts.
 
 `make shot` needs the headless ares fork (`ARES=` overrides its path). The
 Makefile lists the rest: `PERSP=2` turns the camera by itself for measuring
@@ -142,7 +143,9 @@ The game's main view is drawn by `sh_src/persp.c`: a camera with perspective
 that circles the hero.
 
 The default Fixed angle camera holds its heading while the hero walks. X
-and Z turn it 90 degrees, and holding MODE zooms in. Free orbit can swing
+and Z turn it 90 degrees, and holding MODE zooms in. In either camera,
+tap MODE to cycle resolution. Hold for 15 vblanks to start zooming.
+Free orbit can swing
 toward a clearer view when a wall hides the hero. A new direction press
 pauses that swing, and manual camera turns hold off recovery for three seconds.
 
@@ -160,16 +163,21 @@ a walking or attack animation.
 | MODE, held | pull back to show more, until it is let go |
 | MODE, tapped | next resolution: 160x112, 320x112, 320x224 |
 
-The resolutions are there to be compared by playing. A voxel at the hero
-covers the same 2x2 screen pixels in all three; what changes is how many
-pixels are worked out and how many are copies. In one lit room in ares they
-ran at 30, 20 and 15 frames a second. Each has its own compiled copy of the
-ray routine, so nothing is decided per pixel. Black is written as CRAM
-index 1, not 0: the 32X drops a zero written to the framebuffer as a byte.
+The game starts in wide mode. Tap MODE on a six-button pad to move
+from wide to fine, then coarse, then wide again. The current setting
+appears above the status panel for a moment.
 
-The game starts at 320×112. It works out all 320 columns and repeats each
-row on two scanlines. Use `make RES=0` for 160×112 or `make RES=2` for native
-320×224.
+| Build | HUD | Polygon gameplay |
+|---|---|---|
+| `make RES=0` | 160×112 | Voxel edges rounded out to pairs of pixels |
+| `make RES=1` (default) | 320×112 | Single-pixel voxel edges, paired texture samples |
+| `make RES=2` | 320×224 | Single-pixel voxel edges and texture samples, 224 distinct rows |
+
+The polygon framebuffer is always 320 pixels wide. The coarse label
+describes the voxel and texture sampling grid. Both 112-row modes show
+each row twice. The ray renderer has a separate compiled routine for
+each resolution. Black uses palette index 1 because the 32X drops
+zero byte writes to the framebuffer.
 
 During play the rays only look at the room the hero is in and two cells
 round it. In a passage or a dark room, that is two cells round the hero.
@@ -208,20 +216,20 @@ change in `fold_missed`: zero over five levels.
 
 The game draws the hero's room, passages and dark rooms as polygons
 (`sh_src/poly.c`), with the rays' bitmaps on floors and the tops of walls;
-the rays still draw the scripted scenes. `make POLY=` gives everything
+the rays still draw scripted scenes such as the dungeon entrance. The
+Bestiary uses the same polygon renderer as gameplay. `make POLY=` gives everything
 back to the rays, and `make POLY=1` is the polygons in flat colours. A cell that is one height all over is a box, its top
 and the sides that stand above their neighbours each one colour, with
 floors in two shades cell and cell about (a floor is a slab one voxel
 high, however far its plinth has lifted it; a wall is two). A door, stairs, a thing on the
 floor and every creature is drawn as its voxel columns, each a small box
-of whole words. Nothing is sorted: ground is painted first, then what
+rounded to the selected pixel grid. Ground is painted first, then what
 stands on it cell by cell, farthest from the eye first along each axis.
 The secondary SH-2 clears the picture with the fill hardware while the
 primary projects the corners of the cells; then each draws half the
 screen. With `RENDER_TEST=7 RES=1` in ares a room takes about 2,050 ticks
 where the rays take about 6,100, and a fight 2,070 where they take 6,550.
-It draws 320 by 112 whatever resolution is chosen, and blood stains are
-not drawn yet.
+Blood stains are not drawn yet.
 
 A textured software polygon renderer and a cached ground plane were also
 tried and were no faster. They are not in this tree.
@@ -341,6 +349,316 @@ not jump. Turning the camera from the flat view tips it back out first.
   walls for the moment they last, and far floor shimmers. The build uses
   225K of the 256K of RAM.
 
+### Rival Lights rendering notes
+
+The SH-2 disassembly notes and ares traces for both demos are on
+`32x-builder`'s `wip/packed-span` branch. Read the study from any checkout
+without switching branches. Its reproduction commands run from the
+`32x-builder` root, where the demos live under `srcref/Rival_Lights_Demo*`.
+
+```sh
+git -C ~/src/32x-builder show 7f186fa:devdoc/RIVAL-LIGHTS-32X.md
+```
+
+[The solid span writer](sh_src/poly_span.h) uses the idea from
+`0x06003180` in the regular demo. It handles odd edges with bytes, aligns
+with a word and writes 16 pixels at a time with four longword stores.
+The textured spans still sample the bitmap. Each SH-2 times its own draw
+and the split moves in pairs of pixels. Rounding the old boundary down
+made a one-pixel correction move two pixels left or none right.
+
+[The polygon renderer](sh_src/poly.c) also reuses the top corner and
+bottom row found while clipping each quad. Before either CPU walks an
+8×8 voxel model, it projects the full horizontal extent from the same
+steps it uses for individual columns. A model wholly across the split
+costs that CPU no column visits.
+
+#### What the experiments cost
+
+In ares (NTSC-U, SH-2 recompiler, GCC 15.2), `make SNAP=2 POLY=2` and
+`python3 tools/snapbench.py` timed 128 views at each of 12 stations.
+The first column of times averages the 12 medians. Lower is faster.
+
+| Build | Mean median ticks | Worst ticks |
+|---|---:|---:|
+| Before | 4216 | 6020 |
+| Packed solid spans alone | 4225 | 6049 |
+| Symmetric split alone | 4236 | 6071 |
+| Symmetric split and shared quad bounds | 4167 | 6014 |
+| All four changes | 4079 | 5967 |
+
+The combined build improved all 12 medians. The maze went from 6020 to
+5824 at worst. The maze edge rose from 5961 to 5967 and became the slowest
+case. The margin under 6000 ticks is narrow and hardware timing is still
+open. Static RAM ended at `0x0603dd90` in both SNAP builds.
+
+With `make RENDER_TEST=7 RES=1`, the bot measured 32 pairs per scene.
+Mean ticks with creatures went from 2410 to 2346 in rooms, 1896 to 1851
+in passages and 2835 to 2791 in fights. The host check in
+[tools/test_poly_span.c](tools/test_poly_span.c) covers every nonempty
+span on a 320-pixel row and checks that exchanging the CPUs mirrors the
+split.
+
+For the picture check, compare by displayed flip and station. A faster
+run reaches later passages earlier, and two flips can fall in one logged
+refresh. With the timing line masked, 305 matched captures from the last
+six stations agreed. In the first room 127 of 128 samples agreed. At
+refresh 382 the composite PNG differed by 104 pixels even though the
+displayed 32X bank matched byte for byte. The adjacent captures agreed
+and both banks matched after refresh 383. The cause is unresolved.
+
+#### Where pixels get painted twice
+
+A separate trace of the original plain room recorded the row and
+half-open x range of each solid, textured and voxel span before writing
+it. Walking each frame's spans backwards with a bit per pixel counts
+writes later covered by another span. These are 79 complete frames after
+16 settling frames. The hardware clear and loose particles are excluded.
+
+| Source | Pixels written | Later covered |
+|---|---:|---:|
+| Solid quads | 459,678 | 30.5% |
+| Textured quads | 1,047,804 | 8.7% |
+| Voxel columns | 452,626 | 65.9% |
+
+Only 8,040 of 52,084 solid spans held an aligned 16-pixel block.
+Later draws completely covered 43,917 of 91,922 voxel spans in this sample.
+Rival Lights subtracts covered intervals from open ranges on each row.
+Here the painter draws far to near, so skipping a later span just because
+it overlaps an earlier one would hide the nearer surface. A trial needs
+to preserve the visible order and the gaps between separate voxel stacks.
+
+#### Floor and texture experiments
+
+The next pass kept 320×112 and used the preceding optimized build as
+the baseline. Each CPU now tests the projected footprint of a box
+against its own columns before preparing the bitmap or walking its sides.
+A long side beside a pit can use extra corners, so those runs keep the
+full test. A corner behind the near plane can hide the top while leaving
+a side visible.
+
+Each CPU holds four shaded single tiles and four alternating pairs.
+Single tiles wrap every eight texels by masking off the bit that selects
+the second tile. The same mask applies to odd edge pixels in C and to
+the SH-2 loop that paints pairs. A wall cap no longer evicts a pair of
+floor tiles. The extra storage moves the SNAP build's RAM endpoint from
+`0x0603dd90` to `0x0603e1d8` (+1,096 bytes).
+
+| Experiment at 320×112 | Mean median ticks | Worst ticks |
+|---|---:|---:|
+| Before the floor pass | 4079 | 5967 |
+| Cache projected texture steps by row and height | 4126 | 5983 |
+| Eight entries per CPU with duplicate halves copied | 3936 | 5739 |
+| Early horizontal rejection alone | 3867 | 5565 |
+| Early rejection and separate caches, eight singles and four pairs | 3852 | 5633 |
+| **Selected build, four singles and four pairs** | **3854** | **5617** |
+
+These are separate trials. The row cache saved multiplies but lost
+time overall, so the renderer still calculates steps for each span.
+Four singles saved 1,088 bytes against eight and cost two ticks in
+the mean of the medians. All 12 medians improved over the baseline.
+The early rejection trial alone had the lowest worst case.
+
+Separate counters across both CPUs in the east–west passage showed
+about 134 texture requests and 21 misses per frame before, 86 requests
+and 10 misses after. In dungeon 7 (`make RENDER_TEST=7 RES=1`), room,
+passage and fight means fell from 2346, 1851 and 2791 ticks to 2215,
+1752 and 2638. All timings here are from ares.
+
+Temporary SNAP builds checked the 320 visible bytes of each of the
+112 rows after both CPUs finished. All 96 checksums matched at eight
+angles per station. A sanitized host comparison also matched all 128
+texels of 20,000 tile requests against the previous expansion.
+
+#### Voxel occlusion and creature rendering
+
+The floor build drew 356,802 two-pixel words in the voxel column pass
+over 128 plain-room views. Later draws **within the same model** covered
+232,063 (65%). A front-to-back trial kept a bit per word on each row.
+It lost time even with this much overlap. Of the 147,728 spans, 135,919
+were just two or three words wide, leaving little work to save per test.
+
+The game still paints far to near. [The model baker](tools/bake_models.py)
+records each solid stack as a bottom and an exclusive top in one byte.
+The hero gets the same table whenever equipment or an attack pose changes.
+The renderer reads the first stack of each neighbour toward the eye to
+find the hidden part of the side. A gap at the feet leaves that side
+visible. Terrain without gaps needs just the two heights. The model's
+facing sets the two strides once, and the walk steps the projected
+position along with the model indices.
+
+For creatures the far corner depends on the eye relative to the model
+centre. Using the camera heading alone reversed the order on one side
+of the screen. A rear column could then paint its shaded side over a
+nearer top, leaving vertical stripes. To check this, face north with
+an ice monster facing south, move it across the view and watch the
+crown and eyes in all three modes.
+
+| 320×112 in ares, 12 SNAP stations | Mean median ticks | Worst ticks |
+|---|---:|---:|
+| Floor build | 3854 | 5617 |
+| Per-model coverage mask trial | 4148 | 6079 |
+| Stepped walk, stack tables and terrain heights | 3783 | 5468 |
+| Selected build with fixed-point camera multiplies | 3764 | 5490 |
+
+The selected build improved all 12 medians against the floor build.
+With `POLY_PROF=1`, the primary SH-2 spent 1309 ticks per frame on
+creatures in the crowded room, down from 1487. The dungeon 7 bot
+measured 2139 ticks in rooms, 1669 in passages and 2556 in fights.
+Static RAM grew by 616 bytes and the padded SNAP ROM by 16 KiB.
+Hardware timings remain open.
+
+All 96 sampled SNAP framebuffer checksums matched the floor build.
+[The host test](tools/test_poly_columns.c) checks every 15-level
+occupancy pattern, compares baked and runtime stacks and verifies the
+four facings and walk directions against the original column lookup.
+A separate temporary host comparison matched 29,568 rasterizations
+across equipment, attack poses, monsters, terrain and partial assembly.
+
+#### Dual SH-2 workload balancing and synchronization
+
+The secondary starts as soon as the primary accepts the polygon view.
+It reads the framebuffer pointer uncached, writes two identical scanline
+offsets per longword and starts the fills. The primary projects corners
+and lists creatures in parallel. The secondary waits for the list before
+reading scene data, and the primary waits for the last fill before drawing.
+COMM6 still marks completion before loose pieces can cross the split.
+
+[The split](sh_src/poly_span.h) transfers two pixels to the faster CPU
+for every 104 ticks of difference on the previous draw, up to 16 pixels
+per frame. Each CPU keeps at least 64 pixels. This lets a large gap in
+a busy room move the split quickly and leaves small differences alone.
+
+| 320×112 in ares, 12 SNAP stations × 128 views | Mean median ticks | Worst ticks |
+|---|---:|---:|
+| Phase 2 | 3764 | 5490 |
+| Paired scanline writes on the primary | 3738 | 5432 |
+| Paired writes on the secondary, fixed midpoint | 4129 | 5967 |
+| Early start, 96 ticks per pair | 3701 | 5403 |
+| Early start, 104 ticks per pair | 3694 | 5365 |
+
+The last build improved all 12 medians and all 12 worst frames against
+Phase 2. The maze edge left 635 ticks of a 6000-tick render budget.
+Dungeon 7 averaged 2114 ticks in rooms, 1623 in passages and 2532 in
+fights over 32 pairs each, down from 2139, 1669 and 2556. All 96 sampled
+framebuffer checksums matched. SNAP static RAM and padded ROM size were
+unchanged. These are NTSC-U emulator results. Hardware timing remains open.
+
+Use `make SNAP=2 POLY=2` and `tools/snapbench.py` for frame timing.
+For a separate diagnostic run add `POLY_PROF=1` to the build. With the
+same counters applied to both builds, the mean absolute difference in
+draw times fell from 169 to 117 ticks. The primary spent 59 ticks
+waiting for the secondary to finish drawing, down from 81. Its wait for
+the clear rose from 48 to 59 ticks because the secondary now also sets
+up the scanlines. These are averages of the reported station means.
+The gap includes frames where the secondary finished first, so adding
+it to the primary's waits would double count some of the time.
+
+#### Resolution scalability
+
+In ares NTSC-U, each SNAP run turned through 128 views at each of
+12 stations. The table uses FRT ticks. A render taking 6000 ticks
+uses about two vblanks. These are emulator results.
+
+| Renderer | Mean station median | Worst | Crowded room median |
+|---|---:|---:|---:|
+| Phase 3 baseline | 3694 | 5365 | 4688 |
+| Coarse | 3815 | 5652 | 4850 |
+| **Wide** | **3771** | **5534** | **4773** |
+| Fine | 5664 | 8441 | 7536 |
+
+Wide adds 77 ticks to the baseline mean median and leaves 466 ticks
+on the worst view. Coarse draws wider voxel spans using the same byte
+loop and was slightly slower. Fine exceeded the two-vblank budget in
+the crowded room. The wide dungeon 7 bot averaged 2176 ticks in rooms,
+1668 in passages and 2628 in fights over 32 pairs each.
+
+The earlier single-setting trials isolate the costs before adding live
+switching. Single-pixel voxel edges alone measured 3705 / 5345
+(mean median / worst), single-pixel texture sampling alone 3915 / 5680,
+both horizontal changes 3932 / 5685, and doubling only the row count
+5108 / 7400. The final renderer selects the texture loop once per quad.
+It keeps the same camera framing across modes. In fine mode the second
+offset in each line-table pair points to the following framebuffer row.
+
+For a repeatable comparison, run `make SNAP=2 POLY=2 RES=1` followed by
+`tools/snapbench.py --label wide`. Repeat with RES=0 and RES=2 using
+different labels. Restore the game with `make`. A temporary host test
+matched the two CPU bands against a single full-width render in 29,568
+cases per mode. The coarse path also matched 96 sampled Phase 3
+framebuffer checksums. The SNAP static RAM endpoint grew by eight bytes
+to `0x0603e448` with no change in padded ROM size.
+
+#### Visibility and geometry
+
+The primary finds the occupied range of each map row and expands it for
+creatures before projecting corners. Two neighbouring rows share corners,
+so projection includes the outer edges of both. Both CPUs skip empty
+margins in both passes. Gaps inside a row still break runs. Each CPU
+also skips strips of eight voxel columns entirely outside its screen
+band. A wall face checks each neighbouring cell once using the quarters
+it touches. Only cut edges need projected midpoints.
+
+| 12 SNAP stations in ares NTSC-U | Phase 4 mean median | Phase 5 mean median | Phase 4 worst | Phase 5 worst |
+|---|---:|---:|---:|---:|
+| Coarse | 3815 | 3681 | 5652 | 5399 |
+| **Wide (Enhanced)** | **3771** | **3654** | **5534** | **5379** |
+| Fine | 5664 | 5553 | 8441 | 8154 |
+
+Every station median improved in all three modes. Wide saved 263 ticks
+on the worst crowded-room frame (5227 to 4964). Its three shorter
+passage tests all finished below 3000 ticks even at worst. The dungeon 7
+bot averaged 2066 in rooms, 1601 in passages and 2573 in fights.
+
+Fine's worst crowded-room frame fell to 8115 ticks. Two local peaks
+increased in Fine, by 50 ticks in the dark room corner and 79 at the
+maze edge. The latter is now the slowest view. In a separate
+`POLY_PROF=1` run, floor runs averaged 2797 ticks on the primary there.
+Native resolution still exceeds the 6000-tick target.
+
+SNAP static RAM grew by 208 bytes for the row bounds. Padded ROM size
+was unchanged. [The visibility test](tools/test_poly_visibility.c)
+checks empty margins, actor insertion, shared corners and partial edges.
+Temporary builds matched 96 sampled framebuffer checksums per mode against
+Phase 4. A gameplay replay matched all five captures across MODE taps and
+zoom. Timings are emulator measurements.
+
+#### Phase 6A texture sampling
+
+Wide and Coarse draw two aligned words per loop. Keeping the odd edge
+pixels in the same SH-2 assembly block avoids spilling coordinates
+between edge and word stores. Fine draws four single pixels per loop.
+The first iteration handles the remainder in both paths. Both still
+step right to left with the original fixed-point precision.
+
+A host experiment truncated the two coordinates and their increments
+to independent 16-bit lanes (12 and 13 fractional bits). Even with
+no carry between lanes, 237,680 of 9,175,040 texture addresses changed
+on a synthetic sweep of 128 headings over 320 × 224 pixels. The game
+keeps separate 32-bit accumulators.
+
+| 12 SNAP stations in ares NTSC-U | Phase 5 mean median | Phase 6A mean median | Phase 5 worst | Phase 6A worst |
+|---|---:|---:|---:|---:|
+| Coarse | 3681 | 3593 | 5399 | 5266 |
+| **Wide (Enhanced)** | **3654** | **3562** | **5379** | **5223** |
+| Fine (Native) | 5553 | 5450 | 8154 | 7997 |
+
+Every station improved in both median and peak ticks across all three
+modes. Wide has 777 ticks to spare against the 6000-tick target on
+its slowest frame. The dungeon 7 bot averaged 2009 ticks in rooms,
+1565 in passages and 2500 in fights. Fine still exceeds budget at
+the maze edge and in the crowded room. A separate instrumented Fine
+run reported higher primary floor time at the maze edge (3264 vs
+2797 ticks), despite the lower uninstrumented frame time. Recheck
+the component timers before using them to guide cache placement.
+
+Temporary SH-2 tests matched a scalar reference in 2556 cases covering
+widths 1 through 320, both texture masks and both store widths, with
+guard bytes intact. All 96 sampled framebuffer checksums per mode and
+five gameplay captures across MODE taps and zoom matched Phase 5.
+The Wide SNAP static RAM endpoint and padded gameplay ROM size were
+unchanged. Hardware timing remains unverified.
+
 ## Combat on screen
 
 Rogue reports a fight as text. The renderer uses the same combat data to
@@ -359,6 +677,36 @@ animate attacks and defeats.
   thrown apart as loose voxels that fall, lie a moment and vanish. In 3D,
   nearby defeats swing behind the hero for the red spray and the opponent's breakup before returning
   to gameplay. A small stain stays on the death tile for the current floor.
+
+### Creature attacks and weapon presentation
+
+[The pose baker](tools/attack_poses.py) moves parts of the existing
+A–Z models in their own coordinates before the ROM is built. It fills
+short gaps at joints and keeps attacks inside the rotated 8×8 footprint.
+Each pose has its own visibility runs. A creature's existing lunge timer
+selects wind-up at 12–10 ticks left, contact at 9–6, recovery at 5–3
+and rest below that. The reply delay holds the resting pose. The
+perspective game and Bestiary share the models. The flat sprite view
+keeps its existing sprites.
+
+Switching to a different weapon type raises, displays and lowers it over
+24 animation ticks. A new attack interrupts the display. This takes no
+extra Rogue turn. The hero uses the existing equipment cache so armor
+and weapon poses combine at runtime. Rogue's combat rules are unchanged.
+
+The 78 extra poses occupy 117 KiB of cartridge data including the runs.
+The padded game grew by 120 KiB to 3,244,032 bytes. The Enhanced SNAP
+static RAM endpoint moved up 24 bytes. In ares NTSC-U, the 12-station
+mean median rose from 3562 to 3591 ticks and the peak from 5220 to 5246.
+A temporary stress scene surrounded the hero with an ice monster, bat,
+snake, troll and dragon, cycling all five through attacks at once.
+With the same movement and camera path, rigid models measured 4362
+mean median and 6585 peak, animated models 4382 and 6581. That stress
+case exceeds the 6000-tick target. Hardware timing is unverified.
+
+[The column test](tools/test_poly_columns.c) checks the baked pose
+variants, face connectivity, stack intervals and rotated neighbour
+access. Run the commands at the top of the test after editing the models.
 
 ## Player death
 
@@ -422,8 +770,95 @@ Item names in the controller lists omit Rogue's inventory letters. When a
 pickup offers a shortcut, A closes the notice and C uses the item shown.
 
 The Bestiary under **A → Options** shows creatures defeated in the current run.
-Browse with Up/Down, turn the model with Left/Right, and press A to see
-its lunge. B returns to Options.
+Browse with Up/Down, turn with Left/Right and press A to play an attack.
+On a six-button pad, Z steps through wind-up, contact, recovery and rest.
+The camera holds its heading while stepping. MODE toggles a full-screen
+close-up. On Player, X cycles weapons and Y cycles armor for preview
+only. C cycles death previews, Start replays one and B exits.
+
+For an unlocked gallery build, run `make BESTIARY=1`. After the
+intro it opens the Bestiary with the entire roster available. B enters
+the dungeon. Use `make` to restore the normal build.
+
+### Phase 8A Bestiary rendering
+
+The polygon builds draw the plinth and the actor separately at 320×224.
+The actor uses the gameplay model, pose, column order and visibility
+runs even when a lunge carries it beyond the plinth. The two SH-2s split
+the picture at column 240 in the list and 160 in the close-up, leaving
+the dungeon's adaptive split alone. Staged death poses, arrows and
+debris use the polygon framebuffer's 512-byte row spacing after the
+CPUs join. The ray path uses packed 320-byte rows.
+
+The Bestiary requests a new picture every two video ticks, previously
+four. Rotation and pose durations still follow elapsed video ticks.
+The following ares NTSC-U measurements time rendering only. They
+exclude menu drawing, buffer swaps and the wait between pictures.
+
+| Native view | Old median ticks | New median ticks | Old peak | New peak |
+|---|---:|---:|---:|---:|
+| List | 6517.5 | 1780.5 | 8382 | 2723 |
+| Full screen | 6760.5 | 1746 | 8466 | 3005 |
+
+Temporary timing builds sampled the player and 26 monsters at rest
+and in three attack poses, at four headings per pose in each view
+(864 renders per build). Death sequences were checked separately.
+In another build all 108 comparison frames matched a single full-width
+draw. All 96 sampled Enhanced dungeon checksums matched Phase 7.
+The 12-station dungeon mean median increased from 3591 to 3625 ticks
+and the peak from 5246 to 5327. Hardware timing remains unverified.
+
+### Phase 8B Bestiary voxel faces
+
+In polygon builds the Bestiary reuses the room corner grid at one-voxel
+spacing. The plinth and the actor share its projected endpoints, including
+the extra rows reached during lunges. Each SH-2 visits stacks from far
+to near, checking the actual neighbour at each height. It skips buried
+faces and paints exposed tops and the two camera-facing sides as
+perspective quads. Tops use shade 7, X sides 3 and Y sides 5.
+
+In the list, adjacent faces of the same colour blend together. Press
+MODE to inspect the model with a one-shade edge on each cube. Edge
+shading uses the original face bounds before clipping to a CPU band.
+The dungeon still draws its fast column boxes. Staged death effects
+keep their separate animation renderer.
+
+| Native view in ares NTSC-U | 8A median | 8B median | 8A peak | 8B peak |
+|---|---:|---:|---:|---:|
+| List | 1780.5 | 2072.5 | 2723 | 3229 |
+| Zoom | 1746 | 2256 | 3005 | 3746 |
+
+The same 864-render test above includes 432 samples per view. Times
+are FRT ticks. All 108 sampled dual-CPU pictures matched a full-width
+draw and 96 Enhanced gameplay checksums matched Phase 8A. The dungeon
+mean median was 3591 ticks, with a peak of 5275. Each padded ROM grew
+by 8 KiB. These results still need verification on a physical 32X.
+
+### Bestiary close-up grid
+
+The follow-up grid experiment darkens a shared edge once using the
+material's own shade ramp. A small highlight just inside a vertical
+face suggests a bevel. The list and the dungeon retain their previous
+shading. In the unlocked Bestiary, press MODE and use Left/Right to
+examine the edges while turning.
+
+Across the same 432 zoom samples in ares the median rose from 2256
+to 2425 ticks and the peak from 3746 to 4134. All 108 comparison
+frames matched a single full-width draw. The padded ROM size stayed
+at 3,252,224 bytes.
+
+The current close-up keeps the shared edges and highlights but uses
+the original one-step shadow on each material. Press MODE to zoom,
+C to cycle deaths, and Start to replay one. Try the second finish
+(Split for the hero or Sword for a creature). Zoom stays active and
+loose fragments move at half speed in that view.
+
+The Bestiary borrows temporary dungeon model storage for up to 960
+body voxels and 96 impact particles. Each solid, non-shadow voxel of
+the final pose gets a trajectory, including any gear still in that
+pose. The fragments use small shaded screen blocks. Pummel and Mace
+keep their pool effect. Dungeon combat keeps its 96-particle limit
+and samples the body as before.
 
 ## Text
 

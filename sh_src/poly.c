@@ -5,7 +5,7 @@
  * neighbours, each one colour, floors in two shades cell and cell about.
  * Anything else (a door, stairs, a thing on
  * the floor) and every creature is drawn as its voxel columns, each column
- * a small box of whole words. Nothing is textured.
+ * a small box. The Bestiary projects individual voxel faces instead.
  *
  * Nothing is sorted either. Ground goes down first, since ground hides
  * nothing that stands. Then what stands is drawn cell by cell, the cells
@@ -13,7 +13,7 @@
  * boxes on a grid whatever the perspective.
  *
  * The primary SH-2 projects the corners of the cells and lists the
- * creatures while the secondary clears the picture with the fill hardware.
+ * creatures while the secondary writes the line table and clears the picture.
  * Then each draws its half of the screen in that same order. The
  * framebuffer takes no write while a fill runs, so spans are written by
  * the CPUs themselves. Rows are 512 bytes apart: a row is one 256-word
@@ -22,28 +22,24 @@
  * POLY=2 gives floors the bitmap the rays give them, eight by eight to a
  * cell, and no two shades. The camera does not roll, so level ground is
  * one depth along a row of the screen and a step across the row is one
- * step over the ground: a span is two adds and a look a sample, a sample
- * to a word, which is the two pixels of a column. It is a quad to a cell
+ * step over the ground: a span is two adds and a look a sample, one sample
+ * per pair of pixels at 112 rows or per pixel at 224. It is a quad to a cell
  * still: the floor is two tiles turn and turn about, so no two cells side
  * by side share a bitmap. The tops of walls are done the same.
  *
- * It draws 320 by 112 whatever resolution is asked for. */
+ * Coarse and wide repeat 112 rows. Wide resolves individual pixels
+ * on voxel edges. Fine also doubles the row count and texture samples. */
 #ifdef POLY
 #include "mars.h"
 #include "string.h"
 #include "persp.h"
 #include "persp_poly.h"
 
-#define FB_W      320
-#define FB_H      VIEW_H
-/* The primary draws left of a column and the secondary right of it. The
- * frame is done when the slower is, so the column goes toward whichever
- * took longer over the last frame: a room is seldom the same on both
- * sides of the middle. */
-#define SPLIT_MIN   64
-#define SPLIT_MAX   (FB_W - 64)
-#define SPLIT_STEP  16                     /* the most it moves in a frame */
-#define PAGE      256
+#include "poly_span.h"
+#include "poly_visibility.h"
+
+#define FB_H      (persp_job.rows)
+#define PAGE      POLY_ROW_WORDS
 #define FIRST     0x100                    /* words: after the line table */
 #define BLACK     0x0101
 
@@ -81,11 +77,15 @@ static struct {
     int32_t near;                          /* depth under which nothing is shown */
     int split;                             /* the column the two CPUs meet at */
     int pits;                              /* some cell in view is one: see is_pit() */
+    int repeat;                            /* one if each row spans two scanlines */
+    const vmodel_t *plinth;                 /* set only for a Bestiary frame */
+    int detail;                            /* shade individual voxel edges in zoom */
     int n_seen;
 } frame;
 static struct {
     vox_creature_t c;
     const vcol_t (*model)[CELL];
+    const poly_runs_t *runs;
     uint8_t next;                          /* the next in the same cell, and one */
 } seen[MAX_SEEN];
 static uint8_t standing[VIEW_H_MAX * VIEW_W_MAX];   /* the first creature in a cell, and one */
@@ -105,9 +105,8 @@ static int16_t split = FB_W / 2;
 #define POLY_OFF 0
 #endif
 #define OFF(n) (POLY_OFF & (n))
-enum { PROF_FLOOR, PROF_GROUND, PROF_LEDGE, PROF_WALL, PROF_TERRAIN, PROF_CREATURE, PROF_DRAW, PROF_FRAME,
-       PROF_OTHER_CPU, PROF_KINDS };
 #ifdef POLY_PROF
+#include "poly_prof.h"
 __attribute__((used)) uint32_t poly_prof[PROF_KINDS];
 #define PROF(kind, work) do { if (lo == 0) { uint16_t t_ = ticks(); work; poly_prof[kind] += (uint16_t)(ticks() - t_); } \
                               else { work; } } while (0)
@@ -124,6 +123,7 @@ static inline uint16_t ticks(void) {
 static uint16_t recip[256];                /* 65536 / n, from 2 */
 /* By model: its height if it has one, the least height of its columns, and
  * the colours of its top and its side. */
+static uint8_t model_solid[VOX_MODELS_MAX];
 static uint8_t model_flat[VOX_MODELS_MAX], model_base[VOX_MODELS_MAX];
 static uint8_t model_top[VOX_MODELS_MAX], model_side[VOX_MODELS_MAX];
 /* A model that is a box on part of its cell and nothing on the rest, as a
@@ -144,32 +144,32 @@ static uint8_t model_foot[VOX_MODELS_MAX];
 #endif
 #define WALL_TOPS TEXTURED
 
-/* What one CPU has ready for bitmaps: the height it last drew one at, and
- * a few bitmaps as words in the light they were asked for in. A bitmap
- * here is two cells wide, the one over cells on even columns of the map
- * and the one over odd: a room's floor is two tiles turn and turn about,
- * and held so a row of it is one span. One tile is itself twice. A few,
- * because the rows of a floor are two by turns and so are a wall's tops.
- * One of these to a CPU: each is only ever seen through its own cache. */
-#define TEX_HELD 4
+/* Each SH-2 keeps its own shaded bitmaps. Single tiles repeat every
+ * eight texels. An alternating floor uses a pair in map column order,
+ * with the even tile first, so a whole run can share one span. */
+#define TEX_PAIRS 4
+#define TEX_SINGLE 4
 typedef struct {
     int z;                                 /* -1 when the frame is new */
     uint32_t q;                            /* (eye - z) / focal, Q16 */
     const uint16_t *words;                 /* the bitmap in use */
-    uint8_t next;                          /* which of those held goes next */
-    struct { const uint8_t *even, *odd; uint32_t light; uint16_t words[2 * CELL * CELL]; } held[TEX_HELD];
+    unsigned across;                       /* byte offset mask for the x coordinate */
+    uint8_t next_pair, next_single;
+    struct { const uint8_t *even, *odd; uint32_t light; uint16_t words[2 * CELL * CELL]; } pair[TEX_PAIRS];
+    struct { const uint8_t *top; uint32_t light; uint16_t words[CELL * CELL]; } single[TEX_SINGLE];
 } tex_t;
-#if TEXTURED
-static tex_t tex_of[2];
-
-/* a * b in Q16: the middle of the 64-bit product, which the compiler
- * shifts out with a library call. */
+/* Q16 product rounded down, without saturation. A camera sine or
+ * cosine has magnitude at most one, so it cannot overflow the map
+ * offsets or voxel steps here. Keep sh2z_mul for the perspective ratio. */
 static inline int32_t mul16(int32_t a, int32_t b) {
     int32_t hi, lo;
     __asm__("dmuls.l %2,%3\n\tsts mach,%0\n\tsts macl,%1\n\txtrct %0,%1"
             : "=&r"(hi), "=&r"(lo) : "r"(a), "r"(b) : "mach", "macl");
     return lo;
 }
+
+#if TEXTURED
+static tex_t tex_of[2];
 
 /* a * b >> 31, unsigned. */
 static inline uint32_t mul31(uint32_t a, uint32_t b) {
@@ -179,15 +179,17 @@ static inline uint32_t mul31(uint32_t a, uint32_t b) {
     return hi;
 }
 
-/* Where ground is at a pixel is in voxels, Q16, times sixteen one way and
- * twice the other, so that the high word of each holds its bits of the
- * bitmap, four across two cells and three down one, where the two can be
- * put together as they are. It is kept
- * unsigned: only those bits are wanted, and they come round right. */
-#define TEXEL(u, v) (*(const uint16_t *)(const void *)((const uint8_t *)texels + \
-                     ((((uint32_t)(u) >> 16) & 0xF0) | (((uint32_t)(v) >> 16) & 0x0E))))
-
 static inline int32_t divide(int32_t n, int32_t d);
+
+/* A wall's bitmap is empty where the wall is not, and a top's edge
+ * can fall a pixel into that. Take the material across the cell. */
+static void shade_tile(uint16_t *words, const uint8_t *top, unsigned light) {
+    for (int i = 0; i < CELL * CELL; i++) {
+        unsigned v = top[i];
+        if (!v && !(v = top[i ^ 4]) && !(v = top[i ^ 32])) v = top[i ^ 36];
+        words[i] = (uint16_t)((v + light) * 0x0101u);
+    }
+}
 
 /* Make ready to draw a bitmap at a height in a light. */
 static void tex_for(tex_t *tex, const uint8_t *even, const uint8_t *odd, unsigned light, int z) {
@@ -196,27 +198,34 @@ static void tex_for(tex_t *tex, const uint8_t *even, const uint8_t *odd, unsigne
         tex->q = (uint32_t)divide((frame.eye_h - z) << 16, persp_job.focal);
     }
     int n = 0;
-    while (n < TEX_HELD && (tex->held[n].even != even || tex->held[n].odd != odd || tex->held[n].light != light)) n++;
-    if (n == TEX_HELD) {
-        n = tex->next;
-        tex->next = (uint8_t)((n + 1) % TEX_HELD);
-        tex->held[n].even = even;
-        tex->held[n].odd = odd;
-        tex->held[n].light = light;
-        uint16_t *words = tex->held[n].words;
-        for (int half = 0; half < 2; half++) {
-            const uint8_t *top = half ? odd : even;
-            /* A wall's bitmap is empty where the wall is not, and a top's
-             * edge can fall a pixel into that: there it takes what is
-             * across the cell from it. */
-            for (int i = 0; i < CELL * CELL; i++) {
-                unsigned v = top[i];
-                if (!v && !(v = top[i ^ 4]) && !(v = top[i ^ 32])) v = top[i ^ 36];
-                *words++ = (uint16_t)((v + light) * 0x0101u);
-            }
+    if (even == odd) {
+        /* Mask off the second tile instead of expanding a duplicate.
+         * Keep single tiles from evicting the alternating floor pairs. */
+        while (n < TEX_SINGLE && (tex->single[n].top != even || tex->single[n].light != light)) n++;
+        if (n == TEX_SINGLE) {
+            n = tex->next_single;
+            tex->next_single = (uint8_t)((n + 1) % TEX_SINGLE);
+            tex->single[n].top = even;
+            tex->single[n].light = light;
+            shade_tile(tex->single[n].words, even, light);
         }
+        tex->across = 0x70;
+        tex->words = tex->single[n].words;
+    } else {
+        while (n < TEX_PAIRS && (tex->pair[n].even != even || tex->pair[n].odd != odd ||
+                                 tex->pair[n].light != light)) n++;
+        if (n == TEX_PAIRS) {
+            n = tex->next_pair;
+            tex->next_pair = (uint8_t)((n + 1) % TEX_PAIRS);
+            tex->pair[n].even = even;
+            tex->pair[n].odd = odd;
+            tex->pair[n].light = light;
+            shade_tile(tex->pair[n].words, even, light);
+            shade_tile(tex->pair[n].words + CELL * CELL, odd, light);
+        }
+        tex->across = 0xF0;
+        tex->words = tex->pair[n].words;
     }
-    tex->words = tex->held[n].words;
 }
 #endif
 
@@ -224,11 +233,16 @@ void poly_init(void) {
     for (int n = 2; n < 256; n++) recip[n] = (uint16_t)(65536u / (unsigned)n);
     for (int m = 0; m < vox_model_count; m++) {
         const vmodel_t *model = &vox_models[m];
+        /* A model whose columns have no gaps needs only the neighbour
+         * heights. Assembly removes whole columns, preserving that property. */
+        model_solid[m] = 1;
         unsigned base = COL_MAXH, flat = model->col[0][0].h;
         const vcol_t *lowest = &model->col[0][0];
         for (int x = 0; x < CELL; x++) {
             for (int y = 0; y < CELL; y++) {
                 const vcol_t *col = &model->col[x][y];
+                for (int z = 0; z < col->h; z++)
+                    if (vox_is_air(col->c[z])) model_solid[m] = 0;
                 if (col->h != flat) flat = DETAIL;
                 if (col->h < base) { base = col->h; lowest = col; }
             }
@@ -292,20 +306,29 @@ static inline uint32_t scale_at(int32_t t) {
 
 /* The row a height shows on at a corner. */
 static inline int row_at(const corner_t *at, int z) {
-    return (int)frame.horizon + (int)(((uint32_t)(frame.eye_h - z) * at->scale) >> 17);
+    unsigned y = ((uint32_t)(frame.eye_h - z) * at->scale) >> 16;
+    return frame.horizon + (int)(frame.repeat ? y >> 1 : y);
 }
+
+/* Empty sentinels above and below the view simplify the corner walk. */
+static poly_extent_t occupied[MAP_H + 2];
 
 /* One divide a corner. Depth and offset are level along a row of corners,
  * so they are stepped, not multiplied. */
 static void project(void) {
     const sh2z_fx_t s = persp_job.s, c = persp_job.c;
     for (int gy = 0; gy <= frame.h; gy++) {
-        int32_t rx = ((frame.x0 * CELL) << 16) - persp_job.ex;
+        /* A corner row belongs to the cells above and below it.
+         * Include the far edge of the last cell in either row. */
+        poly_extent_t cells = poly_corners(occupied[gy], occupied[gy + 1]);
+        int begin = cells.begin, end = cells.end;
+        if (begin >= end) continue;
+        int32_t rx = (((frame.x0 + begin) * CELL) << 16) - persp_job.ex;
         int32_t ry = (((frame.y0 + gy) * CELL) << 16) - persp_job.ey;
-        int32_t t = sh2z_mul(rx, c) + sh2z_mul(ry, s);
-        int32_t u = sh2z_mul(ry, c) - sh2z_mul(rx, s);
-        corner_t *at = corners_row(gy);
-        for (int gx = 0; gx <= frame.w; gx++, at++, t += CELL * c, u -= CELL * s) {
+        int32_t t = mul16(rx, c) + mul16(ry, s);
+        int32_t u = mul16(ry, c) - mul16(rx, s);
+        corner_t *at = corners_row(gy) + begin;
+        for (int gx = begin; gx <= end; gx++, at++, t += CELL * c, u -= CELL * s) {
             if (t < frame.near) {
                 at->scale = 0;
                 continue;
@@ -317,16 +340,22 @@ static void project(void) {
     }
 }
 
-/* The creatures, each hung on the cell its middle is over. */
-static void list_creatures(void) {
+/* Trim only empty margins so a run keeps its original endpoints.
+ * Include creatures even when their centres cross an empty cell. */
+static void list_cells(void) {
     vox_creature_t c;
     memset(standing, 0, sizeof standing);
     frame.n_seen = 0;
-    /* The stairs are in a pit, which takes more care to draw. Most rooms
-     * have none, and pay nothing for it. */
     frame.pits = 0;
-    for (int cy = frame.y0; cy < frame.y0 + frame.h && !frame.pits; cy++) {
-        for (int cx = frame.x0; cx < frame.x0 + frame.w; cx++) {
+    occupied[0] = occupied[frame.h + 1] = (poly_extent_t){frame.w, 0};
+    for (int gy = 0; gy < frame.h; gy++) {
+        int cy = frame.y0 + gy;
+        const uint8_t *tiles = &vox_tile[cy][frame.x0];
+        poly_extent_t row = poly_extent(tiles, frame.w);
+        occupied[gy + 1] = row;
+        /* Stairs need special handling along the rim of their pit. */
+        if (frame.pits) continue;
+        for (int cx = frame.x0 + row.begin; cx < frame.x0 + row.end; cx++) {
             if (persp_cells[cy][cx].ground != DETAIL || model_part[vox_tile[cy][cx]]) continue;
             unsigned lift = vox_lift[cy][cx];
             if ((cx > 0 && vox_lift[cy][cx - 1] > lift) || (cx + 1 < MAP_W && vox_lift[cy][cx + 1] > lift) ||
@@ -340,9 +369,10 @@ static void list_creatures(void) {
     for (int i = 0; vox_creature(i, &c) && frame.n_seen < MAX_SEEN; i++) {
         int cx = ((c.x + CELL / 2) >> 3) - frame.x0, cy = ((c.y + CELL / 2) >> 3) - frame.y0;
         if ((unsigned)cx >= (unsigned)frame.w || (unsigned)cy >= (unsigned)frame.h) continue;
+        poly_include(&occupied[cy + 1], cx);
         int n = frame.n_seen++;
         seen[n].c = c;
-        seen[n].model = persp_creature_model(&c);
+        seen[n].model = persp_creature_model(&c, &seen[n].runs);
         seen[n].next = standing[cy * frame.w + cx];
         standing[cy * frame.w + cx] = (uint8_t)(n + 1);
     }
@@ -352,31 +382,49 @@ static inline int32_t slope(int dx, int dy) {
     return dy == 1 ? dx << 16 : dy < 256 ? dx * (int32_t)recip[dy] : (dx << 16) / dy;
 }
 
+/* Texture coordinates wrap unsigned. Scaling Q16 by 16 and 2 puts
+ * the column and row bits directly in their byte-offset positions in
+ * the high words. Each shaded texel holds the same byte twice. */
+#define TEX_LOOKUP \
+    "\tswap.w\t%[u],%[row]\n" \
+    "\tand\t%[across],%[row]\n" \
+    "\tswap.w\t%[v],r0\n" \
+    "\tand\t#14,r0\n" \
+    "\tor\t%[row],r0\n" \
+    "\tmov.w\t@(r0,%[tex]),r0\n"
+
+/* Advance u during the load delay and v in the loop branch slot. */
+#define TEX_STEP(store) TEX_LOOKUP \
+    "\tadd\t%[du],%[u]\n" \
+    "\t" store "\tr0,@-%[at]\n"
+#define TEX_NEXT(store) TEX_STEP(store) "\tadd\t%[dv],%[v]\n"
+#define TEX_LAST(store) TEX_STEP(store) \
+    "\tdt\t%[n]\n" \
+    "\tbf.s\t1b\n" \
+    "\tadd\t%[dv],%[v]\n"
+
 /* A convex quad, clockwise: from the top point the right side goes on
  * through the points and the left side goes back through them. A span is
  * the pixels from left up to, not including, right, kept to the columns
  * from lo up to hi. clip is known where this is expanded, so a quad that
  * is all inside pays for no clipping. */
-static inline __attribute__((always_inline)) void fill_as(const point_t *p, unsigned colour, int clip, int lo, int hi,
-                                                          const tex_t *tex) {
+static inline __attribute__((always_inline)) void fill_as(const point_t *p, int top, int y_end,
+        unsigned colour, int clip, int lo, int hi, const tex_t *tex, int repeat, int edge) {
+    (void)repeat;
     (void)tex;
-    int top = 0, y_end = p[0].y;
-    for (int i = 1; i < 4; i++) {
-        if (p[i].y < p[top].y) top = i;
-        if (p[i].y > y_end) y_end = p[i].y;
-    }
     int y = p[top].y;
-    if (clip) {
-        if (y >= FB_H || y_end <= 0) return;
-        if (y_end > FB_H) y_end = FB_H;
-    }
+    int last_left = p[top].x, last_right = last_left;
+    if (clip && y_end > FB_H) y_end = FB_H;
 
     int li = top, ri = top, lh = 0, rh = 0;
     int32_t xl = 0, xr = 0, dl = 0, dr = 0;
 #if TEXTURED
     /* Held here: a byte written to the picture could be any of them. */
+    const uint32_t across = tex ? tex->across : 0;
     const uint16_t *const texels = tex ? tex->words : 0;
-    const uint32_t *const rows = persp_rows + 1;
+    /* The 112-row modes sample the odd entries, midway down
+     * each pair of scanlines. Fine uses all 224 entries. */
+    const uint32_t *const rows = persp_rows + repeat;
     const uint32_t q = tex ? tex->q : 0;
     const int32_t cos = persp_job.c, sin = persp_job.s;
     const uint32_t far_u = 32 * (uint32_t)persp_job.focal, far_v = 4 * (uint32_t)persp_job.focal;
@@ -417,6 +465,24 @@ static inline __attribute__((always_inline)) void fill_as(const point_t *p, unsi
         for (; n > 0; n--, line += PAGE * 2) {
             int left = xl >> 16, right = xr >> 16;
             xl += dl; xr += dr;
+            /* Own the shared contour once. Where the left edge recedes,
+             * the adjacent face already inks that step on its right.
+             * Compare unclipped spans so the CPU split stays invisible. */
+            if (edge) {
+                int start = left < lo ? lo : left;
+                int end = right > hi ? hi : right;
+                int inner = last_left == left ? left + 1 : last_left;
+                unsigned shade = colour & 7;
+                uint8_t ink = (uint8_t)(colour - 1);
+                for (int x = start; x < end; x++)
+                    line[x] = x < inner || x >= last_right ? ink : (uint8_t)colour;
+                /* Light catches the inside lip of a vertical face. */
+                if (shade < 7 && inner >= start && inner + 2 < right && inner < end && inner < last_right)
+                    line[inner] = (uint8_t)(colour + 1);
+                last_left = left;
+                last_right = right;
+                continue;
+            }
             if (clip) {
                 if (left < lo) left = lo;
                 if (right > hi) right = hi;
@@ -435,82 +501,105 @@ static inline __attribute__((always_inline)) void fill_as(const point_t *p, unsi
                  *   u = 16 (eye_x + 2 focal fx) + 8 fy (319 - 2p)
                  *   v =  2 (eye_y + 2 focal fy) -   fx (319 - 2p)
                  * The depth is the middle of the row's. One place on the
-                 * row is multiplied for, the even pixel at the span's right
+                 * row is multiplied for, the last pixel or even right
                  * end, and the rest are steps from it: a pixel to the left
                  * is two more half pixels, so two of du and of dv. */
                 uint32_t scratch;
-                const uint32_t across = 0xF0;
-                uint32_t k = mul31(rows[2 * at_row], q);
+                uint32_t k = mul31(rows[repeat ? at_row * 2 : at_row], q);
                 int32_t fx = mul16((int32_t)k, cos), fy = mul16((int32_t)k, sin);
                 uint32_t du = (uint32_t)fy * 8, dv = 0u - (uint32_t)fx;
                 int even = right & ~1;
-                uint32_t m = (uint32_t)(FB_W - 1 - 2 * even);
+                int first = repeat ? even : right - 1;
+                uint32_t m = (uint32_t)(FB_W - 1 - 2 * first);
                 uint32_t u = eye_u + (uint32_t)fx * far_u + du * m, v = eye_v + (uint32_t)fy * far_v + dv * m;
-                if (right & 1) line[even] = (uint8_t)TEXEL(u, v);
-                int words = (even - left) >> 1;
-                du *= 4; dv *= 4;
-                u += du; v += dv;
-                if (words > 0) {
-                    uint16_t *at = (uint16_t *)(void *)(line + even);
-                    /* Two words a turn of the loop, entered halfway for an
-                     * odd count: the count and the branch are a fifth of
-                     * a word's work. */
-                    int odd = words & 1;
-                    words = (words + 1) >> 1;
+                uint8_t *at = line + right;
+                if (!repeat) {
+                    int count = right - left;
+                    du *= 2; dv *= 2;
+                    /* Native spans are nonempty. Round up to groups of
+                     * four and enter at slot 4,3,2,1 for lengths mod 4
+                     * of 1,2,3,0. Each shlr leaves its low bit in T,
+                     * including the shift in the bt.s delay slot. */
                     __asm__ volatile(
-                        "\ttst\t%[odd],%[odd]\n"
-                        "\tbf\t2f\n"
-                        "1:\tswap.w\t%[u],%[row]\n"
-                        "\tand\t%[across],%[row]\n"
-                        "\tswap.w\t%[v],r0\n"
-                        "\tand\t#14,r0\n"
-                        "\tor\t%[row],r0\n"
-                        "\tmov.w\t@(r0,%[tex]),r0\n"
-                        "\tadd\t%[du],%[u]\n"
-                        "\tmov.w\tr0,@-%[at]\n"
-                        "\tadd\t%[dv],%[v]\n"
-                        "2:\tswap.w\t%[u],%[row]\n"
-                        "\tand\t%[across],%[row]\n"
-                        "\tswap.w\t%[v],r0\n"
-                        "\tand\t#14,r0\n"
-                        "\tor\t%[row],r0\n"
-                        "\tmov.w\t@(r0,%[tex]),r0\n"
-                        "\tadd\t%[du],%[u]\n"
-                        "\tmov.w\tr0,@-%[at]\n"
-                        "\tdt\t%[n]\n"
-                        "\tbf.s\t1b\n"
-                        "\tadd\t%[dv],%[v]"
-                        : [at] "+r"(at), [n] "+r"(words), [u] "+r"(u), [v] "+r"(v), [row] "=&r"(scratch)
-                        : [du] "r"(du), [dv] "r"(dv), [tex] "r"(texels), [across] "r"(across), [odd] "r"(odd)
+                        "\tadd\t#3,%[n]\n"
+                        "\tshlr\t%[n]\n"
+                        "\tbt.s\t5f\n"
+                        "\tshlr\t%[n]\n"
+                        "\tbf\t4f\n"
+                        "\tbra\t2f\n"
+                        "\tnop\n"
+                        "5:\tbf\t3f\n"
+                        "1:" TEX_NEXT("mov.b")
+                        "2:" TEX_NEXT("mov.b")
+                        "3:" TEX_NEXT("mov.b")
+                        "4:" TEX_LAST("mov.b")
+                        : [at] "+&r"(at), [n] "+&r"(count), [u] "+&r"(u),
+                          [v] "+&r"(v), [row] "=&r"(scratch)
+                        : [du] "r"(du), [dv] "r"(dv), [tex] "r"(texels),
+                          [across] "r"(across)
                         : "r0", "t", "memory");
+                    continue;
                 }
-                /* u and v are now a word left of the last word written:
-                 * the odd pixel is half a word back to the right. */
-                if (left & 1) line[left] = (uint8_t)TEXEL(u - (du >> 1), v - (dv >> 1));
+                /* Paired modes start at even, writing a single byte if
+                 * right is odd. Split the remaining width into words and
+                 * a left edge bit. A one-pixel span has no whole words.
+                 * Keep both edges here so u and v stay in registers. */
+                int count = even - left, tail;
+                du *= 4; dv *= 4;
+                __asm__ volatile(
+                    "\tmov\t%[at],r0\n"
+                    "\ttst\t#1,r0\n"
+                    "\tbt\t6f\n"
+                    TEX_LOOKUP
+                    "\tnop\n"
+                    "\tmov.b\tr0,@-%[at]\n"
+                    "6:\tadd\t%[du],%[u]\n"
+                    "\tadd\t%[dv],%[v]\n"
+                    "\tshlr\t%[n]\n"
+                    "\tmovt\t%[tail]\n"
+                    "\ttst\t%[n],%[n]\n"
+                    "\tbt\t7f\n"
+                    "\tadd\t#1,%[n]\n"
+                    "\tshlr\t%[n]\n"
+                    "\tbf\t2f\n"
+                    "1:" TEX_NEXT("mov.w")
+                    "2:" TEX_LAST("mov.w")
+                    /* The odd pixel is half a step back to the right. */
+                    "7:\ttst\t%[tail],%[tail]\n"
+                    "\tbt\t8f\n"
+                    "\tshlr\t%[du]\n"
+                    "\tshlr\t%[dv]\n"
+                    "\tsub\t%[du],%[u]\n"
+                    "\tsub\t%[dv],%[v]\n"
+                    TEX_LOOKUP
+                    "\tnop\n"
+                    "\tmov.b\tr0,@-%[at]\n"
+                    "8:\n"
+                    : [at] "+&r"(at), [n] "+&r"(count), [u] "+&r"(u),
+                      [v] "+&r"(v), [row] "=&r"(scratch), [tail] "=&r"(tail),
+                      [du] "+&r"(du), [dv] "+&r"(dv)
+                    : [tex] "r"(texels), [across] "r"(across)
+                    : "r0", "t", "memory");
                 continue;
             }
 #endif
-            if (left & 1) line[left++] = (uint8_t)colour;
-            if (right & 1) line[--right] = (uint8_t)colour;
-            uint16_t *at = (uint16_t *)(void *)(line + left);
-            for (int words = (right - left) >> 1; words > 0; words--) *at++ = (uint16_t)colour;
+            poly_solid_span(line, left, right, colour);
         }
     }
 }
 
-static void fill_clipped(const point_t *p, unsigned colour, int lo, int hi) { fill_as(p, colour, 1, lo, hi, 0); }
-static void fill_inside(const point_t *p, unsigned colour) { fill_as(p, colour, 0, 0, 0, 0); }
-#if TEXTURED
-static void tex_clipped(const point_t *p, int lo, int hi, const tex_t *tex) { fill_as(p, 0, 1, lo, hi, tex); }
-static void tex_inside(const point_t *p, const tex_t *tex) { fill_as(p, 0, 0, 0, 0, tex); }
-#endif
+#undef TEX_LAST
+#undef TEX_NEXT
+#undef TEX_STEP
+#undef TEX_LOOKUP
 
 /* A quad between four corners at four heights, named clockwise as the eye
  * sees it, in the columns from lo up to hi: in a colour, or level and in
  * the bitmap tex has ready. */
-static void quad_as(const corner_t *a, int za, const corner_t *b, int zb,
+static inline __attribute__((always_inline)) void raster_quad(
+                    const corner_t *a, int za, const corner_t *b, int zb,
                     const corner_t *c, int zc, const corner_t *d, int zd,
-                    unsigned colour, int lo, int hi, const tex_t *tex) {
+                    unsigned colour, int lo, int hi, const tex_t *tex, int detail) {
     if (!a->scale || !b->scale || !c->scale || !d->scale) return;
     int left = a->x, right = a->x;
     if (b->x < left) left = b->x; else if (b->x > right) right = b->x;
@@ -523,23 +612,42 @@ static void quad_as(const corner_t *a, int za, const corner_t *b, int zb,
     p[1].x = (int16_t)b->x; p[1].y = (int16_t)row_at(b, zb);
     p[2].x = (int16_t)c->x; p[2].y = (int16_t)row_at(c, zc);
     p[3].x = (int16_t)d->x; p[3].y = (int16_t)row_at(d, zd);
-    int up = p[0].y, down = up;
+    int top = 0, down = p[0].y;
     for (int k = 1; k < 4; k++) {
-        if (p[k].y < up) up = p[k].y;
+        if (p[k].y < p[top].y) top = k;
         if (p[k].y > down) down = p[k].y;
     }
+    /* The edge walk needs these same extrema. Find them once per quad. */
+    int up = p[top].y;
+    if (down <= 0 || up >= FB_H || up == down) return;
+    int inside = left >= lo && right <= hi && up >= 0 && down <= FB_H;
 #if TEXTURED
     if (tex) {
-        if (left >= lo && right <= hi && up >= 0 && down <= FB_H) tex_inside(p, tex);
-        else tex_clipped(p, lo, hi, tex);
+        /* Specialize once per quad. A variable shift per texture row
+         * needs a helper call on SH-2. */
+        if (frame.repeat) {
+            if (inside) fill_as(p, top, down, 0, 0, 0, 0, tex, 1, 0);
+            else fill_as(p, top, down, 0, 1, lo, hi, tex, 1, 0);
+        } else {
+            if (inside) fill_as(p, top, down, 0, 0, 0, 0, tex, 0, 0);
+            else fill_as(p, top, down, 0, 1, lo, hi, tex, 0, 0);
+        }
         return;
     }
 #else
     (void)tex;
 #endif
     colour *= 0x0101u;
-    if (left >= lo && right <= hi && up >= 0 && down <= FB_H) fill_inside(p, colour);
-    else fill_clipped(p, colour, lo, hi);
+    if (detail) fill_as(p, top, down, colour, 1, lo, hi, 0, 0, 1);
+    else if (inside) fill_as(p, top, down, colour, 0, 0, 0, 0, 0, 0);
+    else fill_as(p, top, down, colour, 1, lo, hi, 0, 0, 0);
+}
+
+/* Keep the inspection edge treatment out of dungeon rasterization. */
+static void quad_as(const corner_t *a, int za, const corner_t *b, int zb,
+                    const corner_t *c, int zc, const corner_t *d, int zd,
+                    unsigned colour, int lo, int hi, const tex_t *tex) {
+    raster_quad(a, za, b, zb, c, zc, d, zd, colour, lo, hi, tex, 0);
 }
 
 static void quad(const corner_t *a, int za, const corner_t *b, int zb,
@@ -554,27 +662,28 @@ static inline unsigned ground_at(int cx, int cy) {
     return persp_cells[cy][cx].ground;
 }
 
-/* How high a quarter of a cell stands, by its place among all the
- * quarters of the map: what stands against a side of a box, for what of
- * the side it hides. A wall is on some quarters of its cell only. */
-static unsigned quarter(int qx, int qy) {
-    int cx = qx >> 1, cy = qy >> 1;
-    if (cx < frame.x0 || cy < frame.y0 || cx >= frame.x0 + frame.w || cy >= frame.y0 + frame.h) return 0;
+/* A face can touch one or both halves of each neighbouring cell.
+ * A wall hides the full face only when it occupies every touched quarter. */
+static inline unsigned edge_height(int cx, int cy, unsigned mask) {
     unsigned g = ground_at(cx, cy);
     if (g != DETAIL) return g;
     unsigned tile = vox_tile[cy][cx], part = model_part[tile];
-    if (part) return vox_lift[cy][cx] + ((part >> ((qy & 1) * 2 + (qx & 1))) & 1 ? part >> 4 : 0);
-    return vox_lift[cy][cx] + model_base[tile];
+    unsigned h = part ? ((part & mask) == mask ? part >> 4 : 0) : model_base[tile];
+    return vox_lift[cy][cx] + h;
 }
 
-/* The lowest of the quarters from one to another, which are in a line. */
+/* Horizontal sides can span many cells. Vertical sides stay in one. */
 static unsigned beside(int qx0, int qy0, int qx1, int qy1) {
-    unsigned low = quarter(qx0, qy0);
-    int dx = qx1 > qx0, dy = qy1 > qy0;
-    while (low && (qx0 != qx1 || qy0 != qy1)) {
-        qx0 += dx; qy0 += dy;
-        unsigned other = quarter(qx0, qy0);
-        if (other < low) low = other;
+    int x = qx0 >> 1, y = qy0 >> 1, end = qx1 >> 1;
+    if (x < frame.x0 || end >= frame.x0 + frame.w ||
+        y < frame.y0 || y >= frame.y0 + frame.h) return 0;
+    if (qy0 != qy1) return edge_height(x, y, (qx0 & 1) ? 10 : 5);
+    unsigned low = 255;
+    for (; x <= end; x++) {
+        unsigned touch = poly_edge_mask(x, qx0, qx1, qy0);
+        unsigned h = edge_height(x, y, touch);
+        if (h < low) low = h;
+        if (!low) break;
     }
     return low;
 }
@@ -621,10 +730,6 @@ static void sides(int gx, int gy, unsigned height, int lo, int hi) {
         side(at, under, h, low, lift, flank, plinth + dim, lo, hi);
 }
 
-#if TEXTURED
-static void tex_for(tex_t *tex, const uint8_t *even, const uint8_t *odd, unsigned light, int z);
-#endif
-
 #define BETWEEN(to, a, b) do { (to).x = ((a).x + (b).x) >> 1; (to).scale = ((a).scale + (b).scale) >> 1; } while (0)
 
 /* The long side of a row of cells, the south or the north: one piece for
@@ -656,6 +761,15 @@ static void long_side(int gx, int last, int gy, int across, int qy, int south, i
     }
 }
 
+/* The top and sides use these four projected x coordinates or midpoints
+ * between them. Reject the whole footprint before preparing a texture.
+ * A pit can split a long side at additional corners, so keep those runs. */
+static inline int outside_band(const corner_t *a, const corner_t *b,
+                               const corner_t *c, const corner_t *d, int lo, int hi) {
+    return (a->x <= lo && b->x <= lo && c->x <= lo && d->x <= lo) ||
+           (a->x >= hi && b->x >= hi && c->x >= hi && d->x >= hi);
+}
+
 /* A box on some quarters of a cell, or of a row of cells that are alike
  * from one to another: a wall, or the plinth it stands on. The cells of a
  * row are one box since a box costs by its sides and not its size.
@@ -674,15 +788,25 @@ static void long_box(int gx, int last, int gy, unsigned on, int h, unsigned colo
     const corner_t *under = at + frame.stride, *under_end = end + frame.stride;
     if (!at->scale || !end->scale || !under->scale || !under_end->scale) return;
 
-    corner_t n[3][3];
-    n[0][0] = *at; n[0][2] = *end; n[2][0] = *under; n[2][2] = *under_end;
-    BETWEEN(n[0][1], n[0][0], n[0][2]);
-    BETWEEN(n[2][1], n[2][0], n[2][2]);
-    BETWEEN(n[1][0], n[0][0], n[2][0]);
-    BETWEEN(n[1][2], n[0][2], n[2][2]);
-    BETWEEN(n[1][1], n[1][0], n[1][2]);
+    if ((last == gx || !frame.pits) && outside_band(at, end, under, under_end, lo, hi)) return;
+
     int x0 = on & 5 ? 0 : 1, x1 = on & 10 ? 2 : 1, y0 = on & 3 ? 0 : 1, y1 = on & 12 ? 2 : 1;
-    const corner_t *a = &n[y0][x0], *b = &n[y0][x1], *c = &n[y1][x1], *d = &n[y1][x0];
+    const corner_t *a = at, *b = end, *c = under_end, *d = under;
+    /* Only form midpoints on cut edges. For a quarter box the
+     * original centre averages west and east, in that order. */
+    corner_t west, east, north, south;
+    if (y0 || y1 == 1) {
+        BETWEEN(west, *a, *d);
+        BETWEEN(east, *b, *c);
+        if (y0) { a = &west; b = &east; }
+        else { d = &west; c = &east; }
+    }
+    if (x0 || x1 == 1) {
+        BETWEEN(north, *a, *b);
+        BETWEEN(south, *d, *c);
+        if (x0) { a = &north; d = &south; }
+        else { b = &north; c = &south; }
+    }
     int lift = vox_lift[cy][cx] + model_foot[tile], low;
 
 #if TEXTURED
@@ -760,19 +884,25 @@ static void ledge_run(int gx, int last, int gy, int lo, int hi) {
 }
 
 #if TEXTURED
-/* The top of a cell at one height, in its bitmap. */
-static void top_bitmap(int gx, int gy, unsigned height, tex_t *tex, int lo, int hi) {
+/* A single textured cell. A near corner suppresses the top, but a
+ * side made of the remaining corners can still be visible. */
+static void textured_box(int gx, int gy, unsigned height, tex_t *tex, int lo, int hi) {
     int cx = frame.x0 + gx, cy = frame.y0 + gy, h = (int)height;
     const corner_t *at = &corners_row(gy)[gx], *under = at + frame.stride;
-    tex_for(tex, persp_cells[cy][cx].top, persp_cells[cy][cx].top, vox_light[cy][cx], h);
-    quad_as(at, h, at + 1, h, under + 1, h, under, h, 0, lo, hi, tex);
+    if (at->scale && at[1].scale && under->scale && under[1].scale) {
+        if (outside_band(at, at + 1, under, under + 1, lo, hi)) return;
+        const uint8_t *top = persp_cells[cy][cx].top;
+        tex_for(tex, top, top, vox_light[cy][cx], h);
+        quad_as(at, h, at + 1, h, under + 1, h, under, h, 0, lo, hi, tex);
+    }
+    sides(gx, gy, height, lo, hi);
 }
 #endif
 
 /* Eight by eight voxel columns, a column at a time from the far corner to
  * the near one. They are small beside their distance, so one point is
  * projected and the columns are placed by steps from it. A column is the
- * box round where its footprint falls, as wide as whole words: its top in
+ * box round where its footprint falls, rounded out to pixels or pairs. Its top is in
  * the colour of its highest voxel, and under that its side, a row at a
  * time in the colour of the voxel at that height, as far down as the
  * columns in front leave it showing.
@@ -780,13 +910,13 @@ static void top_bitmap(int gx, int gy, unsigned height, tex_t *tex, int lo, int 
  * (x, y) is the voxel of the model's corner and feet the height it stands
  * at. Columns no higher than base are left out, and hide what is under
  * them of the others' sides: base is the ground already painted. */
-static void columns(const vcol_t model[CELL][CELL], int face, int x, int y, int feet, int base,
-                    unsigned lit, unsigned flash, int lo, int hi) {
+static void columns(const vcol_t model[CELL][CELL], const poly_runs_t *runs, int solid,
+                    int face, int x, int y, int feet, int base, unsigned lit, unsigned flash, int lo, int hi) {
     if (OFF(4)) return;
     const sh2z_fx_t s = persp_job.s, c = persp_job.c;
-    int32_t rx = ((x + CELL / 2) << 16) - persp_job.ex, ry = ((y + CELL / 2) << 16) - persp_job.ey;
-    int32_t t = sh2z_mul(rx, c) + sh2z_mul(ry, s);
-    int32_t u = sh2z_mul(ry, c) - sh2z_mul(rx, s);
+    int32_t rx = (x + CELL / 2) * 65536 - persp_job.ex, ry = (y + CELL / 2) * 65536 - persp_job.ey;
+    int32_t t = mul16(rx, c) + mul16(ry, s);
+    int32_t u = mul16(ry, c) - mul16(rx, s);
     if (t < frame.near) return;
     int32_t scale = (int32_t)scale_at(t);
     /* No such thing is 48 pixels from its middle to its edge. */
@@ -798,70 +928,110 @@ static void columns(const vcol_t model[CELL][CELL], int face, int x, int y, int 
      * eye * focal / t / t. */
     int32_t across = scale;
     int32_t aside = -sh2z_mul(across, divide(u, t >> 16));
-    int32_t down = -divide((int32_t)(((uint32_t)frame.eye_h * (uint32_t)scale) >> 1), t >> 16);
-    int32_t xx = sh2z_mul(aside, c) - sh2z_mul(across, s), xy = sh2z_mul(aside, s) + sh2z_mul(across, c);
-    int32_t yx = sh2z_mul(down, c), yy = sh2z_mul(down, s);
-    int32_t rise = scale >> 1;                         /* rows a voxel is tall */
-    int32_t voxels = divide(0x7FFFFFFF, scale >> 2);   /* voxels a row is tall */
-    int32_t x0 = (middle << 16) - (CELL / 2) * (xx + xy);
-    int32_t y0 = frame.horizon * 65536 + (int32_t)(((uint32_t)(frame.eye_h - feet) * (uint32_t)scale) >> 1)
-               - (CELL / 2) * (yx + yy);
+    int32_t eye = frame.eye_h * scale;
+    int32_t down = -divide(frame.repeat ? eye >> 1 : eye, t >> 16);
+    int32_t xx = mul16(aside, c) - mul16(across, s), xy = mul16(aside, s) + mul16(across, c);
+    int32_t yx = mul16(down, c), yy = mul16(down, s);
+    int32_t rise = frame.repeat ? scale >> 1 : scale; /* rows a voxel is tall */
+    int32_t voxels = divide(0x7FFFFFFF, rise >> 1);   /* voxels a row is tall */
+    int32_t x0 = (middle * 65536) - (CELL / 2) * (xx + xy);
+    int32_t above = (frame.eye_h - feet) * scale;
+    int32_t y0 = frame.horizon * 65536 + (frame.repeat ? above >> 1 : above) - (CELL / 2) * (yx + yy);
     int32_t left_by = (xx < 0 ? xx : 0) + (xy < 0 ? xy : 0), right_by = (xx > 0 ? xx : 0) + (xy > 0 ? xy : 0);
     int32_t far_by = (yx < 0 ? yx : 0) + (yy < 0 ? yy : 0), near_by = (yx > 0 ? yx : 0) + (yy > 0 ? yy : 0);
-    int first_x = c > 0 ? CELL - 1 : 0, step_x = c > 0 ? -1 : 1;
-    int first_y = s > 0 ? CELL - 1 : 0, step_y = s > 0 ? -1 : 1;
+    /* The corners of the entire model follow the same steps as a voxel.
+     * Reject it before walking 64 columns on a CPU that sees none of it. */
+    if (x0 + CELL * right_by <= lo * 65536 || x0 + CELL * left_by >= hi * 65536) return;
+    /* Off-axis creatures can show a side even when looking straight
+     * down a corridor. Walk toward the eye on both axes so a distant
+     * shaded side cannot overwrite a nearer top at a rounded edge. */
+    int step_x = (runs ? rx : c) > 0 ? -1 : 1;
+    int step_y = (runs ? ry : s) > 0 ? -1 : 1;
+    int first_x = step_x < 0 ? CELL - 1 : 0;
+    int first_y = step_y < 0 ? CELL - 1 : 0;
     unsigned side = vox_front_shade[lit];
-    lo >>= 1; hi >>= 1;
+    /* The split is even. Rounding outward to a pixel or a pair
+     * before clipping keeps both CPUs inside their own band. */
+    int pair = persp_job.res == PERSP_RES_COARSE;
+    int mask = ~pair;
+    /* The eight columns in a strip advance by xy. Reject a strip
+     * only if its extreme edges miss this CPU, before rounding.
+     * The pair grid and pixel grid both end exactly at the split. */
+    int32_t strip_left = lo * 65536 - right_by;
+    int32_t strip_right = hi * 65536 - left_by;
+    right_by += pair ? 0x1FFFF : 0xFFFF;
+    const int height = FB_H;
 
-    for (int i = 0, mx = first_x; i < CELL; i++, mx += step_x) {
-        for (int j = 0, my = first_y; j < CELL; j++, my += step_y) {
-            const vcol_t *col = vox_model_column(model, face, mx, my);
+    poly_walk_t walk = poly_walk(face, step_x, step_y);
+    int sx = walk.sx, sy = walk.sy, start = walk.start;
+    int32_t xrow = x0 + first_x * xx + first_y * xy;
+    int32_t yrow = y0 + first_x * yx + first_y * yy;
+    xx *= step_x; yx *= step_x; xy *= step_y; yy *= step_y;
+    if (xy > 0) strip_left -= (CELL - 1) * xy;
+    else strip_right -= (CELL - 1) * xy;
+    for (int i = 0; i < CELL; i++, start += sx, xrow += xx, yrow += yx) {
+        if (xrow <= strip_left || xrow >= strip_right) continue;
+        int32_t px = xrow, py = yrow;
+        for (int j = 0, k = start; j < CELL; j++, k += sy, px += xy, py += yy) {
+            const vcol_t *col = &model[(unsigned)k / CELL][(unsigned)k % CELL];
             if (col->h <= base) continue;
-            int32_t px = x0 + mx * xx + my * xy, py = y0 + mx * yx + my * yy;
-            int left = (px + left_by) >> 17, right = (px + right_by + 0x1FFFF) >> 17;
+            int left = ((px + left_by) >> 16) & mask;
+            int right = ((px + right_by) >> 16) & mask;
             int foot = (py + near_by) >> 16, back = (py + far_by) >> 16;
             if (left < lo) left = lo;
             if (right > hi) right = hi;
             if (left >= right || foot <= 0) continue;
             int width = right - left;
 
-            int nx = mx + step_x, ny = my + step_y;
-            const vcol_t *front_x = (unsigned)nx < CELL ? vox_model_column(model, face, nx, my) : 0;
-            const vcol_t *front_y = (unsigned)ny < CELL ? vox_model_column(model, face, mx, ny) : 0;
             int hidden = base;
-            if (front_x && front_y) {
-                int limit = front_x->h < front_y->h ? front_x->h : front_y->h;
-                while (hidden < limit && !vox_is_air(front_x->c[hidden]) &&
-                       !vox_is_air(front_y->c[hidden])) hidden++;
+            if (i + 1 < CELL && j + 1 < CELL) {
+                if (runs) {
+                    hidden = poly_hidden(runs[k + sx][0], runs[k + sy][0]);
+                } else {
+                    const vcol_t *front_x = &model[(unsigned)(k + sx) / CELL][(unsigned)(k + sx) % CELL];
+                    const vcol_t *front_y = &model[(unsigned)(k + sy) / CELL][(unsigned)(k + sy) % CELL];
+                    int limit = front_x->h < front_y->h ? front_x->h : front_y->h;
+                    if (solid) hidden = limit;
+                    else while (hidden < limit && !vox_is_air(front_x->c[hidden]) &&
+                                !vox_is_air(front_y->c[hidden])) hidden++;
+                }
             }
             /* Each continuous stack has its own top. Leave framebuffer pixels
              * between stacks untouched so anything behind can show through. */
-            for (int z = base; z < col->h;) {
-                while (z < col->h && vox_is_air(col->c[z])) z++;
+            for (int z = base, part = 0; z < col->h;) {
                 int low = z;
-                while (z < col->h && !vox_is_air(col->c[z])) z++;
-                if (low == z) break;
+                if (runs) {
+                    unsigned run = runs[k][part++];
+                    if (!run) break;
+                    low = run >> 4;
+                    z = run & 15;
+                } else if (solid) z = col->h;
+                else {
+                    while (z < col->h && vox_is_air(col->c[z])) z++;
+                    low = z;
+                    while (z < col->h && !vox_is_air(col->c[z])) z++;
+                    if (low == z) break;
+                }
                 int tall = (z * rise) >> 16;
                 int upper = back - tall, lip = foot - tall;
-                if (upper >= FB_H) continue;
+                if (upper >= height) continue;
                 if (lip <= upper) lip = upper + 1;
-                int row = upper;
-                uint16_t *at = (uint16_t *)(void *)((uint8_t *)persp_job.fb + (FIRST + upper * PAGE) * 2) + left;
-                unsigned colour = ((flash ? flash & ~7u : col->c[z - 1]) + lit) * 0x0101u;
-                for (; row < lip && row < FB_H; row++, at += PAGE) {
-                    if (row < 0) continue;
-                    for (int w = 0; w < width; w++) at[w] = (uint16_t)colour;
+                int row = upper < 0 ? 0 : upper;
+                uint8_t *at = (uint8_t *)persp_job.fb + (FIRST + row * PAGE) * 2 + left;
+                unsigned colour = (flash ? flash & ~7u : col->c[z - 1]) + lit;
+                for (; row < lip && row < height; row++, at += 2 * PAGE) {
+                    for (int w = 0; w < width; w++) at[w] = (uint8_t)colour;
                 }
                 int bottom_voxel = hidden > low ? hidden : low;
                 int bottom = foot - ((bottom_voxel * rise) >> 16);
                 int32_t layer = z << 16;
-                for (; row < bottom && row < FB_H; row++, at += PAGE) {
+                if (lip < 0) layer += lip * voxels;
+                for (; row < bottom && row < height; row++, at += 2 * PAGE) {
                     layer -= voxels;
-                    if (row < 0) continue;
                     int sample = layer >> 16;
                     if (sample < low) sample = low;
-                    colour = ((flash ? flash & ~7u : col->c[sample]) + side) * 0x0101u;
-                    for (int w = 0; w < width; w++) at[w] = (uint16_t)colour;
+                    colour = (flash ? flash & ~7u : col->c[sample]) + side;
+                    for (int w = 0; w < width; w++) at[w] = (uint8_t)colour;
                 }
             }
         }
@@ -889,8 +1059,7 @@ static void ground(int gx, int gy, tex_t *tex, int lo, int hi) {
         else if (vox_lift[cy][cx]) ledge_run(gx, gx, gy, lo, hi);
     } else if (g && is_ground(tile)) {
 #if TEXTURED
-        top_bitmap(gx, gy, g, tex, lo, hi);
-        sides(gx, gy, g, lo, hi);
+        textured_box(gx, gy, g, tex, lo, hi);
 #else
         if ((cx + cy) & 1) light = light > 2 ? light - 2 : 0;
         box(gx, gy, g, light, lo, hi);
@@ -928,11 +1097,11 @@ static void standing_in(int gx, int gy, tex_t *tex, int lo, int hi) {
         const vmodel_t *partial = vox_assembly_model(cx, cy);
         const vmodel_t *model = partial ? partial : &vox_models[tile];
         if (!partial && model_part[tile]) PROF(PROF_WALL, wall_run(gx, gx, gy, tex, lo, hi));
-        else PROF(PROF_TERRAIN, columns(model->col, 0, cx * CELL, cy * CELL, vox_lift[cy][cx],
+        else PROF(PROF_TERRAIN, columns(model->col, 0, model_solid[tile], 0, cx * CELL, cy * CELL, vox_lift[cy][cx],
                                         partial ? 0 : model_base[tile], vox_light[cy][cx], 0, lo, hi));
     } else if (g && !is_ground(tile)) {
 #if WALL_TOPS
-        PROF(PROF_WALL, top_bitmap(gx, gy, g, tex, lo, hi); sides(gx, gy, g, lo, hi));
+        PROF(PROF_WALL, textured_box(gx, gy, g, tex, lo, hi));
 #else
         box(gx, gy, g, vox_light[cy][cx], lo, hi);
 #endif
@@ -941,7 +1110,87 @@ static void standing_in(int gx, int gy, tex_t *tex, int lo, int hi) {
         const vox_creature_t *c = &seen[n - 1].c;
         int x = c->x + CELL / 2, y = c->y + CELL / 2;
         int feet = g == DETAIL ? vox_lift[cy][cx] + vox_models[tile].col[x & 7][y & 7].h : (int)g;
-        PROF(PROF_CREATURE, columns(seen[n - 1].model, c->face, c->x, c->y, feet + c->z, 0, vox_light[cy][cx], c->flash, lo, hi));
+        PROF(PROF_CREATURE, columns(seen[n - 1].model, seen[n - 1].runs, 0, c->face, c->x, c->y,
+                                    feet + c->z, 0, vox_light[cy][cx], c->flash, lo, hi));
+    }
+}
+
+/* Bestiary only. The room grid is free here. Project one lattice at
+ * voxel spacing for both the plinth and the actor, including its lunge.
+ * Reusing the exact same endpoints keeps adjacent faces watertight. */
+static void preview_grid(int rows) {
+    const int32_t s = persp_job.s, c = persp_job.c;
+    int32_t rx = frame.x0 * CELL * 65536 - persp_job.ex;
+    int32_t ry = frame.y0 * CELL * 65536 - persp_job.ey;
+    int32_t depth = mul16(rx, c) + mul16(ry, s);
+    int32_t side = mul16(ry, c) - mul16(rx, s);
+    frame.stride = CELL + 1;
+    for (int y = 0; y <= rows; y++, depth += s, side += c) {
+        corner_t *at = corners_row(y);
+        int32_t t = depth, u = side;
+        for (int x = 0; x <= CELL; x++, t += c, u -= s) {
+            uint32_t scale = t < frame.near ? 0 : scale_at(t);
+            at[x].scale = scale;
+            at[x].x = FB_W / 2 + (int32_t)(((int64_t)u * scale) >> 32);
+        }
+    }
+}
+
+/* Remove the farther end first, even when the eye lies between the
+ * outer planes of the model. This also handles a head-on camera. */
+static void preview_order(int order[CELL], int eye) {
+    int first = 0, last = CELL - 1;
+    for (int i = 0; i < CELL; i++)
+        order[i] = eye >= (first + last + 1) * 32768 ? first++ : last--;
+}
+
+static void preview_quad(const corner_t *a, const corner_t *b, const corner_t *c,
+                         const corner_t *d, int high, int low, unsigned colour, int lo, int hi) {
+    raster_quad(a, high, b, high, c, low, d, low, colour, lo, hi, 0, frame.detail);
+}
+
+static int preview_filled(const vcol_t *col, int z) {
+    return col && z < col->h && !vox_is_air(col->c[z]);
+}
+
+static void preview_faces(const vcol_t model[CELL][CELL], int face, int offset,
+                          int feet, int lo, int hi) {
+    int xs[CELL], ys[CELL];
+    int ex = persp_job.ex - frame.x0 * CELL * 65536;
+    int ey = persp_job.ey - (frame.y0 * CELL + offset) * 65536;
+    preview_order(xs, ex);
+    preview_order(ys, ey);
+    for (int j = 0; j < CELL; j++) {
+        int y = ys[j];
+        int dy = ey < y * 65536 ? -1 : ey > (y + 1) * 65536 ? 1 : 0;
+        for (int i = 0; i < CELL; i++) {
+            int x = xs[i];
+            const vcol_t *col = vox_model_column(model, face, x, y);
+            if (!col->h) continue;
+            const corner_t *a = corners_row(y + offset) + x, *b = a + 1;
+            const corner_t *d = a + frame.stride, *c = d + 1;
+            if ((a->x >= hi && b->x >= hi && c->x >= hi && d->x >= hi) ||
+                (a->x <= lo && b->x <= lo && c->x <= lo && d->x <= lo)) continue;
+
+            /* Face normals parallel to X and Y have different lighting.
+             * The edge order goes left to right on the visible side. */
+            int dx = ex < x * 65536 ? -1 : ex > (x + 1) * 65536 ? 1 : 0;
+            const vcol_t *nx = (unsigned)(x + dx) < CELL ? vox_model_column(model, face, x + dx, y) : 0;
+            const vcol_t *ny = (unsigned)(y + dy) < CELL ? vox_model_column(model, face, x, y + dy) : 0;
+            const corner_t *xl = dx < 0 ? a : c, *xr = dx < 0 ? d : b;
+            const corner_t *yl = dy < 0 ? b : d, *yr = dy < 0 ? a : c;
+            for (int z = 0; z < col->h; z++) {
+                unsigned material = col->c[z];
+                if (vox_is_air(material)) continue;
+                int h = feet + z + 1;
+                if (dx && !preview_filled(nx, z))
+                    preview_quad(xl, xr, xr, xl, h, h - 1, material + 3, lo, hi);
+                if (dy && !preview_filled(ny, z))
+                    preview_quad(yl, yr, yr, yl, h, h - 1, material + 5, lo, hi);
+                if (!preview_filled(col, z + 1))
+                    preview_quad(a, b, c, d, h, h, material + 7, lo, hi);
+            }
+        }
     }
 }
 
@@ -952,6 +1201,16 @@ static void standing_in(int gx, int gy, tex_t *tex, int lo, int hi) {
 static void draw(int lo, int hi) {
     tex_t *tex = 0;
     if (OFF(8)) return;
+    if (frame.plinth) {
+        /* Both bands paint the stand first. The attacker can extend
+         * beyond its footprint without being cut into terrain cells. */
+        preview_faces(frame.plinth->col, 0, 0, 0, lo, hi);
+        if (frame.n_seen) {
+            const vox_creature_t *c = &seen[0].c;
+            preview_faces(seen[0].model, c->face, c->y - frame.y0 * CELL, 1, lo, hi);
+        }
+        return;
+    }
 #if TEXTURED
     tex = &tex_of[lo != 0];
     tex->z = -1;
@@ -963,8 +1222,11 @@ static void draw(int lo, int hi) {
         for (int side_y = 0; side_y < 2; side_y++) {
             int gy = side_y ? frame.h - 1 : 0, end_y = side_y ? (eye_gy > 0 ? eye_gy : 0) - 1 : (eye_gy < frame.h ? eye_gy : frame.h);
             for (; side_y ? gy > end_y : gy < end_y; gy += side_y ? -1 : 1) {
+                int begin = occupied[gy + 1].begin, end = occupied[gy + 1].end;
+                if (begin >= end) continue;
                 for (int side_x = 0; side_x < 2; side_x++) {
-                    int gx = side_x ? frame.w - 1 : 0, end_x = side_x ? (eye_gx > 0 ? eye_gx : 0) - 1 : (eye_gx < frame.w ? eye_gx : frame.w);
+                    int gx = side_x ? end - 1 : begin;
+                    int end_x = side_x ? (eye_gx > begin ? eye_gx : begin) - 1 : (eye_gx < end ? eye_gx : end);
                     /* Walls side by side along the row that are alike are
                      * one box, and so are the plinths under them: first
                      * is where such a run began, or -1. Nothing stands on
@@ -1020,7 +1282,22 @@ static void draw(int lo, int hi) {
 }
 
 void poly_secondary(void) {
-    for (int row = 0; row < FB_H; row++) {
+    /* Read the buffer and row count uncached while the primary
+     * builds the scene. Write two line offsets per store.
+     * Starting a fill sooner would discard writes to the line table. */
+    typedef uint32_t __attribute__((may_alias)) line_pair_t;
+    volatile line_pair_t *lines = (line_pair_t *)SHARED(persp_job.fb);
+    int rows = SHARED(persp_job.rows);
+    /* Big endian. The low half selects the second scanline. */
+    uint32_t offset = FIRST * 0x10001u;
+    uint32_t step = PAGE * 0x10001u;
+    if (rows > VIEW_H) {
+        offset += PAGE;
+        step *= 2;
+    }
+    for (int k = 0; k < VIEW_H; k++, offset += step) lines[k] = offset;
+
+    for (int row = 0; row < rows; row++) {
         FILL_WAIT();
         MARS_VDP_FILLEN = FB_W / 2 - 1;
         MARS_VDP_FILADR = (uint16_t)(FIRST + row * PAGE);
@@ -1031,6 +1308,7 @@ void poly_secondary(void) {
     /* The primary's work is read only once it is whole: this CPU's cache
      * was emptied before the frame and has taken none of it in. */
     while (!SHARED(listed));
+    __asm__ volatile ("" ::: "memory");
     /* This CPU's timer is its own, and nothing else sets it to count as
      * the primary's does. */
     SH2_FRT_TCR = 0x02;
@@ -1052,8 +1330,8 @@ static void pieces(void) {
         if (t < frame.near) continue;
         uint32_t scale = scale_at(t);
         int word = (FB_W / 2 + (int)(((int64_t)u * (int32_t)scale) >> 32)) >> 1;
-        int row = (int)frame.horizon + (int)(((uint32_t)(frame.eye_h * 16 - pz) * scale) >> 21);
-        if ((unsigned)word >= FB_W / 2 - 1 || (unsigned)row >= FB_H - 1) continue;
+        int row = (int)frame.horizon + (int)(((uint32_t)(frame.eye_h * 16 - pz) * scale) >> (20 + frame.repeat));
+        if ((unsigned)word >= FB_W / 2 - 1 || (unsigned)row >= (unsigned)(FB_H - 1)) continue;
         uint16_t *at = (uint16_t *)(void *)((uint8_t *)persp_job.fb + (FIRST + row * PAGE) * 2) + word;
         if (piece == 2) {
             /* Larger pieces keep a lit top and a darker side as they fall. */
@@ -1068,6 +1346,58 @@ static void pieces(void) {
     }
 }
 
+/* Start the line table and clear while the primary prepares the scene. */
+static void begin_frame(int boundary) {
+    SHARED(cleared) = 0;
+    SHARED(listed) = 0;
+    __asm__ volatile ("" ::: "memory");
+    MARS_SYS_COMM6 = POLY_GO;
+
+    frame.eye_x = persp_job.ex >> 16;
+    frame.eye_y = persp_job.ey >> 16;
+    frame.eye_h = persp_job.eye_h;
+    frame.repeat = FB_H == VIEW_H;
+    frame.horizon = persp_job.horizon * (2 - frame.repeat);
+    frame.split = boundary;
+    /* The divider takes a signed dividend: the focal length goes as far
+     * up as leaves it one, and the depth comes down to match. */
+    frame.up = 23;
+    while (persp_job.focal >> (31 - frame.up)) frame.up--;
+    frame.down = 33 - frame.up;
+    frame.near = persp_job.t_near - (persp_job.t_near >> 2);
+}
+
+/* Publish both the model and its matching runs before either CPU draws. */
+static int draw_bands(void) {
+    __asm__ volatile ("" ::: "memory");
+    SHARED(listed) = 1;
+    while (!SHARED(cleared));
+    __asm__ volatile ("" ::: "memory");
+    uint16_t began = ticks();
+    draw(0, frame.split);
+    int mine = (uint16_t)(ticks() - began);
+    while (MARS_SYS_COMM6 == POLY_GO);
+    return mine;
+}
+
+void poly_bestiary(const vmodel_t *plinth, int cx, int cy, int zoom, const vox_creature_t *actor) {
+    /* Keep the display split near the model, independent of the dungeon
+     * load balancer. Staged deaths add their own geometry after the join. */
+    begin_frame(zoom ? FB_W / 2 : 3 * FB_W / 4);
+    frame.plinth = plinth;
+    frame.detail = zoom;
+    frame.x0 = cx;
+    frame.y0 = cy;
+    frame.n_seen = actor != 0;
+    if (actor) {
+        seen[0].c = *actor;
+        seen[0].model = persp_creature_model(actor, &seen[0].runs);
+    }
+    /* The preview always lunges along +Y by at most three voxels. */
+    preview_grid(CELL + (actor ? actor->y - cy * CELL : 0));
+    draw_bands();
+}
+
 int poly_frame(void) {
 #ifdef POLY_PROF
     uint16_t frame_began = ticks();
@@ -1080,50 +1410,29 @@ int poly_frame(void) {
     if (frame.w < 1 || frame.h < 1 ||
         (frame.w + 1) * (frame.h + 1) > (VIEW_H_MAX + 1) * (VIEW_W_MAX + 1) ||
         frame.w * frame.h > VIEW_H_MAX * VIEW_W_MAX) return 0;
-    frame.eye_x = persp_job.ex >> 16;
-    frame.eye_y = persp_job.ey >> 16;
-    frame.eye_h = persp_job.eye_h;
-    frame.horizon = persp_job.horizon;
-    frame.split = split;
-    /* The divider takes a signed dividend: the focal length goes as far
-     * up as leaves it one, and the depth comes down to match. */
-    frame.up = 23;
-    while (persp_job.focal >> (31 - frame.up)) frame.up--;
-    frame.down = 33 - frame.up;
-    frame.near = persp_job.t_near - (persp_job.t_near >> 2);
-
-    /* Every row is shown on two scanlines. The line table is in the
-     * framebuffer, so it is written before the secondary starts to clear:
-     * a write during a fill is lost. */
-    uint16_t *lines = persp_job.fb;
-    for (int k = 0; k < 2 * FB_H; k++) lines[k] = (uint16_t)(FIRST + (k / 2) * PAGE);
-
-    SHARED(cleared) = 0;
-    SHARED(listed) = 0;
-    MARS_SYS_COMM6 = POLY_GO;
+    begin_frame(split);
+    frame.plinth = 0;
+    list_cells();
     project();
-    list_creatures();
-    SHARED(listed) = 1;
-    while (!SHARED(cleared));
-    uint16_t began = ticks();
-    draw(0, frame.split);
-    int mine = (uint16_t)(ticks() - began);
-    while (MARS_SYS_COMM6 == POLY_GO);
+#ifdef POLY_PROF
+    uint16_t prepared = ticks();
+#endif
+    int mine = draw_bands();
+#ifdef POLY_PROF
+    uint16_t joined = ticks();
+#endif
+    int its = SHARED(secondary_ticks);
 #ifdef POLY_PROF
     poly_prof[PROF_DRAW] += (uint32_t)mine;
-    poly_prof[PROF_OTHER_CPU] += SHARED(secondary_ticks);
-    poly_prof[PROF_FRAME] += (uint16_t)(ticks() - frame_began);
+    poly_prof[PROF_OTHER_CPU] += (uint32_t)its;
+    poly_prof[PROF_FRAME] += (uint16_t)(joined - frame_began);
+    poly_prof[PROF_CLEAR_WAIT] += (uint16_t)(began - prepared);
+    poly_prof[PROF_JOIN_WAIT] += (uint16_t)(joined - began - mine);
+    /* Take the absolute difference before summing. The slower CPU can
+     * change from frame to frame even within the same room. */
+    poly_prof[PROF_GAP] += (uint32_t)(mine > its ? mine - its : its - mine);
 #endif
-    /* Were the work spread evenly over the columns, this would even it
-     * out in one go; it is not, so go half way and no more than a step. */
-    int its = SHARED(secondary_ticks);
-    int move = (its - mine) * (FB_W / 4) / (its + mine + 1);
-    if (move > SPLIT_STEP) move = SPLIT_STEP;
-    if (move < -SPLIT_STEP) move = -SPLIT_STEP;
-    move += split;
-    if (move < SPLIT_MIN) move = SPLIT_MIN;
-    if (move > SPLIT_MAX) move = SPLIT_MAX;
-    split = (int16_t)(move & ~1);
+    split = (int16_t)poly_next_split(split, mine, its);
     if (!persp_actors_hidden()) pieces();
     return 1;
 }

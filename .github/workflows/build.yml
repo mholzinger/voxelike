@@ -77,6 +77,18 @@ jobs:
           grep -aq "$V" rom/voxelike.32x     # the title screen will say so
           cp rom/voxelike.32x "voxelike-$V.32x"
 
+      - name: Build the unlocked Bestiary
+        run: |
+          set -euo pipefail
+          V="${{ steps.name.outputs.version }}"
+          make VERSION="$V" MARSDEV="$MARSDEV" BESTIARY=1
+          grep -aq "$V" rom/voxelike.32x
+          if cmp -s "voxelike-$V.32x" rom/voxelike.32x; then
+            echo "Bestiary build is identical to the game"
+            exit 1
+          fi
+          cp rom/voxelike.32x "voxelike-$V-bestiary.32x"
+
       - uses: actions/upload-artifact@v4
         with:
           name: voxelike-${{ steps.name.outputs.version }}
@@ -87,11 +99,11 @@ jobs:
         run: |
           set -euo pipefail
           V="${{ steps.name.outputs.version }}"
-          tools/release_notes.sh "$V" "${{ steps.name.outputs.previous }}" "voxelike-$V.32x" > notes.md
+          tools/release_notes.sh "$V" "${{ steps.name.outputs.previous }}" "voxelike-$V.32x" "voxelike-$V-bestiary.32x" > notes.md
           # Rogue's licence asks to go wherever a binary of it goes.
           cp rogue/LICENSE.TXT LICENSE-rogue.txt
           cp LICENSE LICENSE-voxelike.txt
-          gh release create "v$V" "voxelike-$V.32x" LICENSE-rogue.txt LICENSE-voxelike.txt \
+          gh release create "v$V" "voxelike-$V.32x" "voxelike-$V-bestiary.32x" LICENSE-rogue.txt LICENSE-voxelike.txt \
             --title "$V" --notes-file notes.md \
             --prerelease --target "$GITHUB_SHA"
 

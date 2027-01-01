@@ -249,6 +249,68 @@ static void box_line(int x, int y, int width, const char *line, int len) {
 	text_put(x + 2, y, line, len, TEXT_HUD, 1);
 }
 
+void plat_name_player(char name[ROGUE_NAME_MAX + 1]) {
+	enum { COLS = 8, ROWS = 5, LEFT = 2, TOP = 3, WIDTH = 36, HEIGHT = 21 };
+	static const char keys[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 -'.";
+	int x = 0, y = 0, length = 0, lower = 0;
+	prev_pad = MARS_SYS_COMM8;
+	for(;;) {
+		text_begin();
+		for(int row = TOP + 1; row < TOP + HEIGHT - 1; row++)
+			text_fill(LEFT + 1, row, WIDTH - 2, TEXT_HUD);
+		text_put(LEFT + 2, 5, "Name your adventurer", -1, TEXT_HUD, 1);
+		text_put(LEFT + 2, 7, length ? name : "Rodney", -1, TEXT_HUD, 1);
+		text_put(LEFT + 2, 9, "D-pad moves   _ is a space", -1, TEXT_HUD, 1);
+
+		for(int row = 0; row < ROWS; row++) {
+			for(int col = 0; col < COLS; col++) {
+				char glyph = keys[row * COLS + col];
+				if(lower && glyph >= 'A' && glyph <= 'Z') glyph += 'a' - 'A';
+				if(glyph == ' ') glyph = '_';
+				int at = LEFT + 3 + col * 4, line = 11 + row * 2;
+				if(row == y && col == x)
+					text_tile(at - 1, line, TEXT_HUD | HUD_CURSOR);
+				text_put(at, line, &glyph, 1, TEXT_HUD, 1);
+			}
+		}
+		text_put(LEFT + 2, 21, "A Add   B Erase   C Case", -1, TEXT_HUD, 1);
+		text_put(LEFT + 2, 22, "START Begin", -1, TEXT_HUD, 1);
+		text_box_outline(LEFT, TOP, WIDTH, HEIGHT);
+		text_commit();
+
+		for(;;) {
+			input_t input = poll(game_blank);
+			if(input.pressed & SEGA_CTRL_START) {
+				while(length && name[length - 1] == ' ') name[--length] = 0;
+				return;
+			}
+			if(input.pressed & SEGA_CTRL_C) {
+				lower = !lower;
+				break;
+			}
+			if((input.pressed & SEGA_CTRL_B) && length) {
+				name[--length] = 0;
+				break;
+			}
+			if((input.pressed & SEGA_CTRL_A) && length < ROGUE_NAME_MAX) {
+				char glyph = keys[y * COLS + x];
+				if(glyph == ' ' && !length) continue;
+				if(lower && glyph >= 'A' && glyph <= 'Z') glyph += 'a' - 'A';
+				name[length++] = glyph;
+				name[length] = 0;
+				break;
+			}
+			if(input.dir) {
+				x = (x + COLS + !!(input.dir & SEGA_CTRL_RIGHT) -
+				     !!(input.dir & SEGA_CTRL_LEFT)) % COLS;
+				y = (y + ROWS + !!(input.dir & SEGA_CTRL_DOWN) -
+				     !!(input.dir & SEGA_CTRL_UP)) % ROWS;
+				break;
+			}
+		}
+	}
+}
+
 static void box_footer(int x, int y, int width, const char *label) {
 	int len = 0;
 	while(label[len]) len++;
@@ -260,6 +322,15 @@ static void box_footer(int x, int y, int width, const char *label) {
 #define SNAP_TEXT_(x) #x
 #define SNAP_TEXT(x)  SNAP_TEXT_(x)
 #define RES_SHOWN     150   /* vblanks a new resolution's name stays up */
+
+#if defined(PERSP) && !defined(STATS)
+static int shown_res = -1;
+static int resolution_label(void) {
+	extern int cam_res;
+	extern uint32_t cam_res_at;
+	return cam_res_at && MARS_SYS_COMM12 - cam_res_at < RES_SHOWN ? cam_res : -1;
+}
+#endif
 
 static char *put_number(char *p, const char *label, unsigned n) {
 	char digits[10];
@@ -455,9 +526,8 @@ static int compose_hud(void) {
 #ifdef PERSP
 	{
 		static const char *const res_name[] = { "160x112", "320x112", "320x224" };
-		extern int cam_res;
-		extern uint32_t cam_res_at;
 #ifdef STATS
+		extern int cam_res;
 		/* A measuring build says how it is doing: frames a second, then
 		 * the mean and worst FRT ticks to draw one (3000 is one vblank). */
 		extern uint16_t perf_fps, perf_mean, perf_worst;
@@ -524,11 +594,11 @@ static int compose_hud(void) {
 			text_put(HUD_X, STATUS_ROW - 5 + i, line, HUD_W, TEXT_YELLOW, 1);
 		}
 #endif
-		(void)cam_res_at;
 #else
 		/* The resolution names itself for a moment when it is changed. */
-		if(cam_res_at && MARS_SYS_COMM12 - cam_res_at < RES_SHOWN) {
-			text_put(HUD_X, STATUS_ROW - 2, res_name[cam_res], HUD_W, TEXT_YELLOW, 1);
+		shown_res = resolution_label();
+		if(shown_res >= 0) {
+			text_put(HUD_X, STATUS_ROW - 2, res_name[shown_res], HUD_W, TEXT_YELLOW, 1);
 		}
 #endif
 	}
@@ -683,14 +753,15 @@ static const char *command_line(int i) {
 }
 
 #ifdef PERSP
-extern void game_bestiary_frame(int kind, uint16_t yaw, int lunge, death_blow_t blow, int age);
+extern void game_bestiary_frame(int kind, uint16_t yaw, unsigned pose, int zoom, death_blow_t blow, int age);
 extern void game_bestiary_end(void);
 extern void game_bestiary_wait(void);
 
 static int preview_kind, preview_dirty;
 static uint16_t preview_yaw, preview_death_yaw;
 static uint32_t preview_at, preview_attack, preview_death;
-static int preview_finish;
+static int preview_finish, preview_step, preview_zoom;
+static int preview_weapon, preview_armor, preview_equip;
 typedef struct { const char *name; death_style_t style; } finish_t;
 static const finish_t finishes[] = {
 	{ "Mace", DEATH_CRUSH }, { "Sword", DEATH_CUT },
@@ -717,14 +788,27 @@ static const finish_t *bestiary_finishes(void) {
 static void bestiary_frame(void) {
 	uint32_t now = MARS_SYS_COMM12;
 	uint32_t elapsed = now - preview_at;
-	if(elapsed < 4 && !preview_dirty) {
+	/* Polygon previews can refresh twice as often. Pose and rotation
+	 * timing still follow elapsed video ticks. */
+#ifdef POLY
+	const unsigned interval = 2;
+#else
+	const unsigned interval = 4;
+#endif
+	if(elapsed < interval && !preview_dirty) {
 		game_bestiary_wait();
 		return;
 	}
-	static const uint8_t reach[] = { 0, 1, 3, 2, 0 };
-	unsigned phase = (now - preview_attack) / 4;
-	int lunge = preview_attack && phase < sizeof reach ? reach[phase] : 0;
-	if(preview_attack && phase >= sizeof reach) preview_attack = 0;
+	static const uint8_t poses[] = { 0, 12, 8, 4, 0 };
+	unsigned pose = poses[preview_step];
+	if(preview_attack) {
+		uint32_t ticks = now - preview_attack;
+		if(preview_equip && ticks < VOX_PRESENT_TICKS)
+			pose = vox_presentation(VOX_PRESENT_TICKS - ticks);
+		else if(!preview_equip && ticks / 5 < sizeof poses)
+			pose = poses[ticks / 5];
+		else preview_attack = 0;
+	}
 	death_blow_t blow = { DEATH_CLAW, 0, 0 };
 	int age = -100;
 	if(preview_death) {
@@ -734,26 +818,40 @@ static void bestiary_frame(void) {
 		age = (int)(now - preview_death) - 10;
 		if(!preview_kind && age >= 0) age = vox_hero_death_age(age);
 		int release = preview_kind ? vox_enemy_pose_ticks(blow.style) : vox_hero_death_ticks(blow.style);
+		/* Give each loose voxel time to read at inspection scale. */
+		if(preview_zoom && age > release) age = release + (age - release) / 2;
 		if(age >= release + 40) {
 			preview_death = 0;
 			age = -100;
 		}
 	}
-	if(!preview_death) preview_yaw += (uint16_t)(elapsed * 145);
+	if(!preview_death && !preview_step) preview_yaw += (uint16_t)(elapsed * 145);
 	preview_at = now;
 	preview_dirty = 0;
 	uint16_t view_yaw = preview_yaw;
 	if(age > 0 && (blow.style == DEATH_CUT || blow.style == DEATH_SLICES))
 		view_yaw += (uint16_t)((age < 20 ? age : 20) * 0x1800 / 20);
-	game_bestiary_frame(preview_kind, view_yaw, lunge, blow, age);
+	/* Only the preview may see the borrowed equipment. */
+	int weapon = vox_hero_weapon, armor = vox_hero_armor;
+	vox_hero_weapon = preview_weapon;
+	vox_hero_armor = preview_armor;
+	game_bestiary_frame(preview_kind, view_yaw, pose, preview_zoom, blow, age);
+	vox_hero_weapon = weapon;
+	vox_hero_armor = armor;
 }
 
 static void show_bestiary(void) {
 	enum { LIST_W = 19, LIST_ROWS = 17 };
 	uint8_t kinds[27] = { 0 };
 	int count = 1;
-	for(int i = 0; i < 26; i++)
-		if(defeated_count[i]) kinds[count++] = (uint8_t)(i + 1);
+	for(int i = 0; i < 26; i++) {
+#ifndef BESTIARY_PREVIEW
+		if(!defeated_count[i]) continue;
+#endif
+		kinds[count++] = (uint8_t)(i + 1);
+	}
+	preview_step = preview_zoom = 0;
+	rogue_gear(&preview_armor, &preview_weapon);
 	int sel = 0, first = 0;
 	preview_kind = kinds[0];
 	preview_yaw = 0xD000;
@@ -762,29 +860,42 @@ static void show_bestiary(void) {
 	preview_at = MARS_SYS_COMM12;
 	for(;;) {
 		text_begin();
-		box_line(HUD_X, 2, HUD_W, "Bestiary", -1);
-		text_box_outline(HUD_X, 1, HUD_W, 3);
-		if(sel < first) first = sel;
-		if(sel >= first + LIST_ROWS) first = sel - LIST_ROWS + 1;
-		int shown = count - first < LIST_ROWS ? count - first : LIST_ROWS;
-		for(int i = 0; i < shown; i++) {
-			int kind = kinds[first + i];
-			text_fill(HUD_X + 1, i + 5, LIST_W - 2, TEXT_HUD);
-			if(first + i == sel) text_tile(HUD_X + 1, i + 5, TEXT_HUD | HUD_CURSOR);
-			text_put(HUD_X + 2, i + 5, kind ? rogue_monster_name(kind) : "Player",
-			         LIST_W - 3, TEXT_HUD, 1);
+		if(preview_zoom) {
+			text_put(2, 1, preview_kind ? rogue_monster_name(preview_kind) : "Player", -1, TEXT_HUD, 1);
+			text_put(2, 26, "MODE List   Z Step   A Attack", -1, TEXT_HUD, 1);
+		} else {
+			box_line(HUD_X, 2, HUD_W, "Bestiary", -1);
+			text_box_outline(HUD_X, 1, HUD_W, 3);
+			if(sel < first) first = sel;
+			if(sel >= first + LIST_ROWS) first = sel - LIST_ROWS + 1;
+			int shown = count - first < LIST_ROWS ? count - first : LIST_ROWS;
+			for(int i = 0; i < shown; i++) {
+				int kind = kinds[first + i];
+				text_fill(HUD_X + 1, i + 5, LIST_W - 2, TEXT_HUD);
+				if(first + i == sel) text_tile(HUD_X + 1, i + 5, TEXT_HUD | HUD_CURSOR);
+				text_put(HUD_X + 2, i + 5, kind ? rogue_monster_name(kind) : "Player",
+				         LIST_W - 3, TEXT_HUD, 1);
+			}
+			text_box_outline(HUD_X, 4, LIST_W, shown + 2);
+			if(preview_kind) {
+				char tally[20];
+				*put_number(tally, "Defeated  ", defeated_count[preview_kind - 1]) = 0;
+				box_line(21, 22, 18, tally, -1);
+				text_box_outline(21, 21, 18, 3);
+			} else {
+				static const char *const weapons[] = { "Bare hands", "Mace", "Sword", "Bow", "Arrow",
+					"Dagger", "Two-hand sword", "Dart", "Shuriken", "Spear" };
+				static const char *const armors[] = { "No armor", "Leather", "Ring mail", "Studded", "Scale",
+					"Chain", "Splint", "Banded", "Plate" };
+				box_line(21, 21, 18, weapons[preview_weapon + 1], -1);
+				box_line(21, 22, 18, armors[preview_armor + 1], -1);
+			}
+			box_line(HUD_X, 25, HUD_W, preview_kind ? "L/R Turn  Z Step  MODE Zoom" :
+			         "X Gear  Y Armor  Z Step  MODE Zoom", -1);
+			box_line(21, 20, 18, preview_finish < 0 ? "Death previews" : bestiary_finishes()[preview_finish].name, -1);
+			box_footer(HUD_X, 26, HUD_W, "A Attack  C Next death  B Back");
+			text_box_outline(HUD_X, 24, HUD_W, 4);
 		}
-		text_box_outline(HUD_X, 4, LIST_W, shown + 2);
-		if(preview_kind) {
-			char tally[20];
-			*put_number(tally, "Defeated  ", defeated_count[preview_kind - 1]) = 0;
-			box_line(21, 22, 18, tally, -1);
-			text_box_outline(21, 21, 18, 3);
-		}
-		box_line(HUD_X, 25, HUD_W, "D-Pad Browse/Turn  Start Replay", -1);
-		box_line(21, 20, 18, preview_finish < 0 ? "Death previews" : bestiary_finishes()[preview_finish].name, -1);
-		box_footer(HUD_X, 26, HUD_W, "A Attack  C Next death  B Back");
-		text_box_outline(HUD_X, 24, HUD_W, 4);
 		text_commit();
 		preview_dirty = 1;
 		for(;;) {
@@ -793,8 +904,28 @@ static void show_bestiary(void) {
 				game_bestiary_end();
 				return;
 			}
-			if(in.pressed & SEGA_CTRL_A) {
+			if(in.pressed & SEGA_CTRL_MODE) {
+				preview_zoom ^= 1;
 				preview_death = 0;
+				break;
+			}
+			if(in.pressed & SEGA_CTRL_Z) {
+				preview_attack = preview_death = 0;
+				preview_step = (preview_step + 1) % 4;
+				preview_dirty = 1;
+			}
+			if(!preview_kind && (in.pressed & (SEGA_CTRL_X | SEGA_CTRL_Y))) {
+				if(in.pressed & SEGA_CTRL_X) preview_weapon = (preview_weapon + 2) % 10 - 1;
+				if(in.pressed & SEGA_CTRL_Y) preview_armor = (preview_armor + 2) % 9 - 1;
+				preview_step = preview_death = 0;
+				preview_equip = (in.pressed & SEGA_CTRL_X) && preview_weapon >= 0;
+				if(preview_equip) preview_yaw = 0xD000;
+				preview_attack = MARS_SYS_COMM12;
+				break;
+			}
+			if(in.pressed & SEGA_CTRL_A) {
+				preview_equip = 0;
+				preview_step = preview_death = 0;
 				preview_attack = MARS_SYS_COMM12;
 			}
 			if(in.pressed & (SEGA_CTRL_C | SEGA_CTRL_START)) {
@@ -803,7 +934,7 @@ static void show_bestiary(void) {
 					                              sizeof player_deaths / sizeof player_deaths[0];
 					preview_finish = (preview_finish + 1) % total;
 				} else if(preview_finish < 0) preview_finish = 0;
-				preview_attack = 0;
+				preview_step = preview_attack = 0;
 				preview_death_yaw = preview_yaw;
 				preview_death = MARS_SYS_COMM12;
 				break;
@@ -814,6 +945,7 @@ static void show_bestiary(void) {
 			if(step && count > 1) {
 				sel = (sel + count + step) % count;
 				preview_kind = kinds[sel];
+				preview_step = 0;
 				preview_finish = -1;
 				preview_attack = preview_death = 0;
 				break;
@@ -1012,6 +1144,16 @@ static int command_key(void) {
 	return '.';
 #endif
 #endif
+#if defined(PERSP) && defined(BESTIARY_PREVIEW)
+	static int opened;
+	if(!opened) {
+		opened = 1;
+		show_bestiary();
+		compose_hud();
+		text_commit();
+		idle_since = MARS_SYS_COMM12;
+	}
+#endif
 	uint16_t pending = 0;
 #if defined(PERSP) && !defined(BOT) && !defined(BENCH)
 	pending = entry_dir;
@@ -1060,7 +1202,12 @@ static int command_key(void) {
 			pending = 0;
 			if(dir != blocked && dir_key(dir)) return step_key(dir);
 		}
-		if(hud_holding && MARS_SYS_COMM12 - held_at >= MSG_HOLD) {
+		int refresh = hud_holding && MARS_SYS_COMM12 - held_at >= MSG_HOLD;
+#if defined(PERSP) && !defined(STATS)
+		/* A camera change can happen without taking a turn. */
+		if(shown_res != resolution_label()) refresh = 1;
+#endif
+		if(refresh) {
 			compose_hud();
 			text_commit();
 		}

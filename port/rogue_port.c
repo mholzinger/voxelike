@@ -25,9 +25,10 @@ bool allscore = TRUE;
  *	main() up to the point where the first level exists.
  */
 void
-rogue_start(void)
+rogue_start(const char *name)
 {
-    strcpy(whoami, "Rodney");
+    strncpy(whoami, name[0] ? name : "Rodney", ROGUE_NAME_MAX);
+    whoami[ROGUE_NAME_MAX] = 0;
     dnum = (int) time(NULL);
     seed = dnum;
 

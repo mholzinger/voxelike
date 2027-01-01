@@ -39,6 +39,10 @@ extern int vox_hero_cx, vox_hero_cy;   /* where the last screen load found '@' *
 /* The passage the hero is in as far as it has been found, doors and all,
  * as x0 y0 x1 y1. Zero when he is not in one. */
 int vox_passage(int *bounds);
+/* The three equip poses follow the 12 attack ticks in the pose selector. */
+enum { VOX_RAISE = 13, VOX_SHOW, VOX_LOWER, VOX_PRESENT_TICKS = 24 };
+unsigned vox_presentation(unsigned left);
+int vox_present_weapon(int changed, unsigned steps);
 extern int vox_hero_armor, vox_hero_weapon;   /* Rogue's numbers for what he wears and wields, -1 for nothing */
 extern int vox_hero_x, vox_hero_y;     /* top left voxel of the hero right now */
 extern int vox_hero_busy;              /* the hero is still walking or lunging */
@@ -108,8 +112,19 @@ void vox_hero_hit_flash(int on);
 
 /* Spray red fragments while the hero is still standing. */
 enum { DEATH_SPLIT_TICKS = 30, DEATH_SINK_TICKS = 40 };
+/* A loose voxel, in sixteenths: what a creature leaves when it dies. */
+typedef struct {
+    int16_t x, y, z;
+    int8_t vx, vy, vz;
+    uint8_t life;
+    uint8_t pixel;        /* as in a creature sprite: material and face */
+    uint8_t chunk;        /* particle size and whether it can float */
+} vox_part_t;
+
+/* One particle per body voxel plus the initial impact spray. */
+enum { VOX_PREVIEW_PARTS = CELL * CELL * COL_MAXH + 96 };
 void vox_preview_begin(int kind, int face, int x, int y, death_blow_t blow,
-                       const vcol_t model[CELL][CELL], int age);
+                       const vcol_t model[CELL][CELL], int age, vox_part_t *storage);
 void vox_preview_end(void);
 int vox_enemy_pose_ticks(death_style_t style);
 int vox_hero_death_ticks(death_style_t style);

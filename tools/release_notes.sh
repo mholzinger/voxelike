@@ -2,11 +2,12 @@
 # A release's notes: what release-notes/<version>.md says changed, if
 # somebody wrote one, and otherwise what was committed since the release
 # before it.
-#   tools/release_notes.sh 0.1.0-alpha.3 [v0.1.0-alpha.2] [rom]
+#   tools/release_notes.sh 0.1.0-alpha.3 [v0.1.0-alpha.2] [rom] [bestiary]
 set -eu
 V=$1
 PREV=${2:-}
 ROM=${3:-}
+BOOK=${4:-}
 echo "## Voxelike32X $V"
 echo
 echo "Alpha: Rogue 5.4.4 in voxels on the Sega 32X. Things are missing and things will change."
@@ -23,9 +24,17 @@ fi
 echo
 echo "### Playing it"
 echo "Load \`voxelike-$V.32x\` in a 32X emulator, a MiSTer's S32X core, or from a flash cart. The title screen says $V. The controls are in the README."
+if [ -n "$BOOK" ]; then
+    echo
+    echo "For the unlocked gallery, load \`$BOOK\`. Press B to enter the dungeon."
+fi
 if [ -n "$ROM" ]; then
 	echo
-	echo "SHA-256: \`$(sha256sum "$ROM" | cut -d' ' -f1)\`"
+	echo "Game SHA-256: \`$(sha256sum "$ROM" | cut -d' ' -f1)\`"
+fi
+if [ -n "$BOOK" ]; then
+    echo
+    echo "Bestiary SHA-256: \`$(sha256sum "$BOOK" | cut -d' ' -f1)\`"
 fi
 echo
 echo "Rogue is copyright its authors and distributed under its own licence, attached as \`LICENSE-rogue.txt\`. The rest is under \`LICENSE-voxelike.txt\`."

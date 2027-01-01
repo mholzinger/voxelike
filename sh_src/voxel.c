@@ -86,20 +86,25 @@ static uint32_t impact_id;
 static unsigned impact_left;
 static unsigned low_hp_phase;
 static int low_hp, hero_appearance_changed;
+static unsigned present_left;
+
+unsigned vox_presentation(unsigned left) {
+    return left > 18 ? VOX_RAISE : left > 6 ? VOX_SHOW : left ? VOX_LOWER : 0;
+}
+
+/* Advance once per displayed frame so catch-up ticks never hide a change. */
+int vox_present_weapon(int changed, unsigned steps) {
+    unsigned before = vox_presentation(present_left);
+    if (changed) present_left = (unsigned)vox_hero_weapon < 9 ? VOX_PRESENT_TICKS : 0;
+    else present_left = present_left > steps ? present_left - steps : 0;
+    return before != vox_presentation(present_left);
+}
 
 enum { PART_SMALL, PART_CHUNK, PART_BUOYANT, PART_FLOATING = PART_BUOYANT + 3 };
 
-/* A loose voxel, in sixteenths: what a creature leaves when it dies. */
-typedef struct {
-    int16_t x, y, z;
-    int8_t vx, vy, vz;
-    uint8_t life;
-    uint8_t pixel;        /* as in a creature sprite: material and face */
-    uint8_t chunk;        /* particle size and whether it can float */
-} part_t;
-
+typedef vox_part_t part_t;
 static part_t dungeon_parts[MAX_PARTS];
-static part_t preview_parts[MAX_PARTS];
+static part_t *preview_parts;
 static part_t *parts = dungeon_parts;
 static int dungeon_part_count, preview_part_count;
 static int preview_tick = -1;
@@ -898,6 +903,8 @@ static void break_body(const ent_t *e, const vcol_t model[CELL][CELL], death_blo
     int floor = lift_under(ex, ey) + e->z;
 
     if (model) {
+        int preview = parts == preview_parts;
+        int limit = preview ? VOX_PREVIEW_PARTS : MAX_PARTS;
         int height = vox_body_height(model);
         int pose_ticks = e->kind ? vox_enemy_pose_ticks(blow.style) : vox_hero_death_ticks(blow.style);
         unsigned floating_bands = 0;
@@ -905,10 +912,10 @@ static void break_body(const ent_t *e, const vcol_t model[CELL][CELL], death_blo
         for (int x = 0; x < CELL; x++) {
             for (int y = 0; y < CELL; y++) {
                 const vcol_t *col = vox_model_column(model, face, x, y);
-                for (int z = 0; z < col->h && n_parts < MAX_PARTS; z++) {
+                for (int z = 0; z < col->h && n_parts < limit; z++) {
                     unsigned material = col->c[z];
                     if (!material || material == VOX_AIR_GAP || material == MAT(MT_SHADOW) ||
-                        (x + y + z) % 6) continue;
+                        (!preview && (x + y + z) % 6)) continue;
                     material = vox_death_material(style, pose_ticks, height, x, y, z, material);
                     int push = breakup[style].push;
                     int vx = (2 * x - 7) * breakup[style].spread + blow.dx * push
@@ -935,7 +942,12 @@ static void break_body(const ent_t *e, const vcol_t model[CELL][CELL], death_blo
                             vy += (py - y) * 3;
                         }
                     }
-                    if (pz < 0) continue;
+                    /* A tipped half can rotate below the stand. Retain
+                     * its voxels at the surface for the preview burst. */
+                    if (pz < 0) {
+                        if (!preview) continue;
+                        pz = 0;
+                    }
                     hero_fragment(ex + px, ey + py, floor + 1 + pz, vx, vy, vz, material + 1, kind);
                 }
             }
@@ -1031,7 +1043,8 @@ static void parts_animate(void) {
 /* The bestiary shares the effects, but its simulation never advances the
  * dungeon's particles, random sequence, entities or terrain. */
 void vox_preview_begin(int kind, int face, int x, int y, death_blow_t blow,
-                       const vcol_t model[CELL][CELL], int age) {
+                       const vcol_t model[CELL][CELL], int age, vox_part_t *storage) {
+    preview_parts = storage;
     dungeon_part_count = n_parts;
     parts = preview_parts;
     n_parts = preview_part_count;
@@ -1077,6 +1090,20 @@ const vox_attack_pose_t *vox_attack_pose(int weapon, unsigned remaining) {
         { {-1,0, 0,-2,1, 2}, { 4,0, 0,1,0,5}, { 2,0, 0,1, 0,4} }, /* spear */
         { {-1,0, 0, 0,0, 0}, { 3,0, 0,0,0,0}, { 1,0, 0,0, 0,0} }, /* unarmed */
     };
+    /* Raise, display, settle. No extra movement or turns while equipping. */
+    static const vox_attack_pose_t show[9][3] = {
+        { {0,0,0,0,2,-1}, {0,0,0,0,4,-2}, {0,0,0,1,2,1} }, /* mace */
+        { {0,0,0,1,2,-2}, {0,0,0,1,1,0},  {0,0,0,1,2,2} }, /* sword */
+        { {0,0,0,1,1,1},  {0,0,0,1,2,-1}, {0,0,0,0,1,0} }, /* bow */
+        { {0,0,0,0,2,-2}, {0,0,0,1,5,0},  {0,0,0,1,2,2} }, /* arrow */
+        { {0,0,0,0,2,-3}, {0,0,0,1,4,0},  {0,0,0,1,1,3} }, /* dagger */
+        { {0,0,0,1,2,-2}, {0,0,0,1,1,0},  {0,0,0,1,2,1} }, /* two-handed */
+        { {0,0,0,1,1,1},  {0,0,0,1,4,-2}, {0,0,0,0,2,2} }, /* dart */
+        { {0,0,0,0,1,-2}, {0,0,0,1,3,1},  {0,0,0,1,1,3} }, /* star */
+        { {0,0,0,1,0,2},  {0,0,0,1,1,0},  {0,0,0,0,0,-1} }, /* spear */
+    };
+    if (remaining >= VOX_RAISE && remaining <= VOX_LOWER && (unsigned)weapon < 9)
+        return &show[weapon][remaining - VOX_RAISE];
     if (remaining <= 2) return 0;
     unsigned phase = remaining >= 10 ? 0 : remaining >= 6 ? 1 : 2;
     return &poses[(unsigned)weapon < 9 ? weapon : 9][phase];
@@ -1207,7 +1234,8 @@ int vox_creature(int i, vox_creature_t *c) {
     c->z = e->z;
     c->kind = e->kind;
     c->face = e->id == HERO_ID && hero_turning ? hero_side : e->face;
-    c->attack = e->id == HERO_ID ? e->lunge : 0;
+    c->attack = e->wait ? 0 : e->lunge;
+    if (e->id == HERO_ID && !c->attack) c->attack = vox_presentation(present_left);
     if (defeat_staged && e->id == HERO_ID)
         c->face = facing(defeated.x - e->x, defeated.y - e->y);
     c->flash = creature_flash(e);
@@ -1232,6 +1260,7 @@ void vox_hero_turn(int dx, int dy) {
 }
 
 void vox_hero_lunge(int dx, int dy) {
+    present_left = 0;
     for (int i = 0; i < n_ents; i++) {
         if (ents[i].id != HERO_ID) continue;
         ents[i].lunge = LUNGE;

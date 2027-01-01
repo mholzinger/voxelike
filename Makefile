@@ -111,6 +111,9 @@ endif
 # (sh_src/poly.c), and the rays draw only the scripted scenes. make POLY=1
 # is the polygons in flat colours, and make POLY= is the rays for everything.
 POLY ?= 2
+ifeq ($(BESTIARY),1)
+SHCCFLAGS += -DBESTIARY_PREVIEW
+endif
 ifeq ($(PERSP),)
 override POLY :=
 endif
@@ -187,7 +190,7 @@ endif
 endif
 .DEFAULT_GOAL := all
 BOTSTAMP := $(ROMDIR)/.bot-$(if $(BOT),on,off)$(if $(RENDER_TEST),-test$(RENDER_TEST))$(if $(SNAP),-snap$(SNAP))$(if $(TAG),-tag$(TAG))
-PERSPSTAMP := $(ROMDIR)/.persp-$(if $(PERSP),$(PERSP),off)-runtime-camera$(if $(GRAVEYARD_CAPTURE),-graveyard-capture)$(if $(FULL_VIEW),-full)$(if $(FOLD_CHECK),-foldcheck)$(if $(RENDER_TEST),-test$(RENDER_TEST))$(if $(RES),-res$(RES))$(if $(STATS),-stats)$(if $(BENCH),-bench$(BENCH))$(if $(ARMOR),-armor$(ARMOR))$(if $(WEAPON),-weapon$(WEAPON))$(if $(POLY),-poly$(POLY))$(if $(SEGA_STILL),-sega$(SEGA_STILL))$(if $(POLY_OFF),-off$(POLY_OFF))$(if $(POLY_PROF),-prof)$(if $(SNAP),-snap$(SNAP))$(if $(TAG),-tag$(TAG))$(if $(HALL_NEAR),-hallnear)$(if $(TERRAIN_ROM),-terrainrom)$(if $(FRINGE_ALL),-fringeall)$(if $(HALL_REACH),-reach$(HALL_REACH))$(if $(HALL_POLY),-hallpoly$(HALL_POLY))$(if $(POLYBENCH),-polybench$(POLYBENCH)-$(EYE)-$(COUNT)-$(ACTORS)-$(SPLIT)-$(SOFT)-$(SHATTER)-$(TEX))
+PERSPSTAMP := $(ROMDIR)/.persp-$(if $(PERSP),$(PERSP),off)-runtime-camera$(if $(filter 1,$(BESTIARY)),-bestiary)$(if $(GRAVEYARD_CAPTURE),-graveyard-capture)$(if $(FULL_VIEW),-full)$(if $(FOLD_CHECK),-foldcheck)$(if $(RENDER_TEST),-test$(RENDER_TEST))$(if $(RES),-res$(RES))$(if $(STATS),-stats)$(if $(BENCH),-bench$(BENCH))$(if $(ARMOR),-armor$(ARMOR))$(if $(WEAPON),-weapon$(WEAPON))$(if $(POLY),-poly$(POLY))$(if $(SEGA_STILL),-sega$(SEGA_STILL))$(if $(POLY_OFF),-off$(POLY_OFF))$(if $(POLY_PROF),-prof)$(if $(SNAP),-snap$(SNAP))$(if $(TAG),-tag$(TAG))$(if $(HALL_NEAR),-hallnear)$(if $(TERRAIN_ROM),-terrainrom)$(if $(FRINGE_ALL),-fringeall)$(if $(HALL_REACH),-reach$(HALL_REACH))$(if $(HALL_POLY),-hallpoly$(HALL_POLY))$(if $(POLYBENCH),-polybench$(POLYBENCH)-$(EYE)-$(COUNT)-$(ACTORS)-$(SPLIT)-$(SOFT)-$(SHATTER)-$(TEX))
 # File times here are whole seconds. A stamp waits one out before it is
 # made, so that it is strictly newer than everything the last build left,
 # and everything that depends on the kind of build is made again.
@@ -317,7 +320,7 @@ sh_src/baked_terrain.h: $(ROMDIR)/bake_terrain
 
 sh_src/voxel.o: sh_src/baked_terrain.h
 
-sh_src/baked3d.h: models/materials.txt models/creatures.txt models/gear.txt tools/bake_models.py
+sh_src/baked3d.h: models/materials.txt models/creatures.txt models/gear.txt tools/bake_models.py tools/attack_poses.py
 	@echo "BAKE $@"
 	@python3 tools/bake_models.py --solid $@
 

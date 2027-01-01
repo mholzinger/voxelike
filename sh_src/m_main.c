@@ -81,9 +81,8 @@ __attribute__((used)) snap_result_t snap_result[SNAP_MOST];
 __attribute__((used)) int snap_done;   /* stations timed, once all of them are */
 #ifdef POLY_PROF
 /* What poly.c's timers came to at each station, over its timed frames. */
-enum { SNAP_PROF_KINDS = 9 };
-extern uint32_t poly_prof[SNAP_PROF_KINDS];
-__attribute__((used)) uint32_t snap_prof[SNAP_MOST][SNAP_PROF_KINDS];
+#include "poly_prof.h"
+__attribute__((used)) uint32_t snap_prof[SNAP_MOST][PROF_KINDS];
 #endif
 
 static void snap_drive(void) {
@@ -103,7 +102,7 @@ static void snap_drive(void) {
 		snap_result[station].median = ticks[SNAP_TURN / 2];
 		snap_result[station].worst = ticks[SNAP_TURN - 1];
 #ifdef POLY_PROF
-		for(int k = 0; k < SNAP_PROF_KINDS; k++) snap_prof[station][k] = poly_prof[k];
+		for(int k = 0; k < PROF_KINDS; k++) snap_prof[station][k] = poly_prof[k];
 #endif
 		frame = 0;
 		if(++station == SNAP_MOST || !rogue_snap_name(station)) {
@@ -112,7 +111,7 @@ static void snap_drive(void) {
 		}
 	}
 #ifdef POLY_PROF
-	if(frame == SNAP_SETTLE) for(int k = 0; k < SNAP_PROF_KINDS; k++) poly_prof[k] = 0;
+	if(frame == SNAP_SETTLE) for(int k = 0; k < PROF_KINDS; k++) poly_prof[k] = 0;
 #endif
 	if(rogue_snap_station(station)) plat_screen_changed = 1;
 	/* Each timed frame looks a step on from the one before, so none is
@@ -277,7 +276,8 @@ static uint16_t best_view(uint16_t first, int count, int step) {
 	return best_yaw;
 }
 
-static void camera_buttons(int reset) {
+/* Both cameras use a tap for resolution and a hold for zoom. */
+static int camera_buttons(int reset) {
 	static const uint16_t behind[4] = { 0x4000, 0x8000, NORTH, 0x0000 };
 	static uint16_t prev, target;
 	static uint32_t y_since, tapped_at, mode_since, hands_at;
@@ -295,8 +295,19 @@ static void camera_buttons(int reset) {
 		hands_at = now ? now : 1;
 		swinging = tapped = tipped = gently = 0;
 		recovery_depth = 0;
-		return;
+		return 0;
 	}
+	if((pad & SEGA_CTRL_MODE) && !(prev & SEGA_CTRL_MODE)) mode_since = now;
+	if(!(pad & SEGA_CTRL_MODE) && (prev & SEGA_CTRL_MODE) && now - mode_since < Y_TAP) {
+		cam_res = (cam_res + 1) % PERSP_RES_COUNT;
+		cam_res_at = now ? now : 1;
+	}
+	int pulling = (pad & SEGA_CTRL_MODE) && now - mode_since >= Y_TAP;
+	if(fixed_camera) {
+		prev = pad;
+		return pulling;
+	}
+
 	int direction = pad & (SEGA_CTRL_UP | SEGA_CTRL_DOWN | SEGA_CTRL_LEFT | SEGA_CTRL_RIGHT);
 	int manual = pad & (SEGA_CTRL_X | SEGA_CTRL_Y | SEGA_CTRL_Z);
 	if(direction) pushed_at = now ? now : 1;
@@ -343,12 +354,6 @@ static void camera_buttons(int reset) {
 		tipped = 1;
 		flat_wanted = !flat_wanted;
 	}
-	if((pad & SEGA_CTRL_MODE) && !(prev & SEGA_CTRL_MODE)) mode_since = now;
-	if(!(pad & SEGA_CTRL_MODE) && (prev & SEGA_CTRL_MODE) && now - mode_since < Y_TAP) {
-		cam_res = (cam_res + 1) % PERSP_RES_COUNT;
-		cam_res_at = now ? now : 1;
-	}
-	int pulling = (pad & SEGA_CTRL_MODE) && now - mode_since >= Y_TAP;
 	prev = pad;
 
 	/* The flat view looks north. */
@@ -373,6 +378,7 @@ static void camera_buttons(int reset) {
 	camera_yaw_settled = !swinging && !manual;
 	cam_flat = clamp(cam_flat + (flat_wanted ? TIP : -TIP), 0, 256);
 	cam_pull = clamp(cam_pull + (pulling ? 24 : -24), 0, 256);
+	return pulling;
 }
 
 int game_camera_fixed(void) {
@@ -691,8 +697,10 @@ void game_frame(void) {
 		uint16_t yaw;
 	} shown;
 #endif
-#ifndef SNAP
-	if(!fixed_camera) camera_buttons(0);
+#ifdef SNAP
+	int zoom = 0;
+#else
+	int zoom = camera_buttons(0);
 #endif
 	if(PERSP > 1) persp_yaw += 0x100;   /* PERSP=2 turns by itself, for measuring */
 
@@ -718,7 +726,9 @@ void game_frame(void) {
 	if(!is_flat) {
 		/* While anything moves, and for the frame it comes to rest, and
 		 * when the hero has changed what he wears or holds. */
+		int previous_weapon = vox_hero_weapon;
 		int dressed = update_hero_gear();
+		dressed |= vox_present_weapon(previous_weapon != vox_hero_weapon, camera_steps);
 		int creatures_changed = vox_moving || settle || dressed;
 		if(creatures_changed) persp_creatures(0);
 		settle = vox_moving;
@@ -733,7 +743,7 @@ void game_frame(void) {
 		int pull = duel_pull(gameplay_pull());
 		uint16_t view_yaw = game_input_yaw();
 		if(fixed_camera) {
-			int target = (MARS_SYS_COMM8 & SEGA_CTRL_MODE) ? 256 : 0;
+			int target = zoom ? 256 : 0;
 			fixed_close += clamp(target - fixed_close, -duel_step, duel_step);
 			pull += (FIGHT_PULL - pull) * fixed_close / 256;
 		}
@@ -1074,13 +1084,12 @@ void game_bestiary_wait(void) {
 	wait_vblank();
 }
 
-void game_bestiary_frame(int kind, uint16_t yaw, int lunge, death_blow_t blow, int age) {
-	if (!kind) update_hero_gear();
+void game_bestiary_frame(int kind, uint16_t yaw, unsigned pose, int zoom, death_blow_t blow, int age) {
 	if(blanked) {
 		vox_palette(VOX_FULL_LIGHT);
 		blanked = 0;
 	}
-	persp_bestiary((uint16_t *)&MARS_FRAMEBUFFER, kind, yaw, lunge, blow, age);
+	persp_bestiary((uint16_t *)&MARS_FRAMEBUFFER, kind, yaw, pose, zoom, blow, age);
 	swapBuffers();
 	sfx_flush();
 }
@@ -1349,7 +1358,9 @@ static void enter_dungeon(void) {
 		swapBuffers();
 		if(!reveal && t == pull_at) {
 			/* The fully raised hero stays on screen until the D-pad moves. */
+#ifndef BESTIARY_PREVIEW
 			while(!game_entry_direction()) wait_vblank();
+#endif
 			entered = MARS_SYS_COMM12 - pull_at;
 			reveal = 1;
 		}
@@ -1393,9 +1404,13 @@ int m_main(void) {
 #if !defined(BOT) && !defined(BENCH) && !defined(SNAP)
 	if(!from_epitaph) sega_logo();
 #endif
-	/* The moment Start goes down seeds the dungeon. */
 	title_screen(from_epitaph);
-	rogue_start();
+	char name[ROGUE_NAME_MAX + 1] = { 0 };
+#if !defined(BOT) && !defined(BENCH) && !defined(SNAP)
+	plat_name_player(name);
+	splash_palette_init();
+#endif
+	rogue_start(name);
 	enter_dungeon();
 	rogue_play();   /* draws and reads the pad from inside plat_getkey */
 	return 0;

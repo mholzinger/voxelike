@@ -58,7 +58,7 @@ typedef struct {
     int z;                 /* how far off the ground a hop has it */
     uint8_t kind;          /* 0 the hero, 1..26 A..Z */
     uint8_t face;          /* way it looks: 0 south, 1 west, 2 north, 3 east */
-    uint8_t attack;        /* countdown for the hero’s equipped attack */
+    uint8_t attack;        /* attack countdown or hero equip pose, zero while waiting */
     uint8_t flash;         /* CRAM index it is flashing, or 0 */
     uint8_t defeated;      /* the staged target awaiting its death pose */
 } vox_creature_t;

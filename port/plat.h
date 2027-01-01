@@ -13,7 +13,10 @@ void          plat_record_kill(int type);
 void plat_show(const unsigned char *cells, int lines, int cols, int main_screen);
 
 /* What the machine calls. */
-void rogue_start(void);
+/* The original tombstone has room for 18 characters between its sides. */
+enum { ROGUE_NAME_MAX = 18 };
+void plat_name_player(char name[ROGUE_NAME_MAX + 1]);
+void rogue_start(const char *name);
 void rogue_play(void);
 const unsigned char *rogue_screen(void);   /* the 80x24 screen's cells */
 int  rogue_under(int x, int y);            /* level character at a screen cell */
