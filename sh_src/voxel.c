@@ -108,6 +108,9 @@ static part_t *preview_parts;
 static part_t *parts = dungeon_parts;
 static int dungeon_part_count, preview_part_count;
 static int preview_tick = -1;
+#ifdef ENCOUNTER
+static int preview_chunks, preview_landed, preview_flame;
+#endif
 static uint32_t dungeon_seed = 12345, preview_seed;
 static int n_parts;
 static int last_depth;
@@ -142,6 +145,7 @@ static const int8_t lunge_reach[LUNGE + 1] = { 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 
 
 /* A front face is darker than the top face lit by the same light. */
 const uint8_t vox_shadow_material = MAT(MT_SHADOW);
+const uint8_t vox_ice_material = MAT(MT_ICE);
 const uint8_t vox_stone_material = MAT(MT_STONE);
 const uint8_t vox_flame_materials[3] = { MAT(MT_RED), MAT(MT_ORANGE), MAT(MT_YELLOW) };
 const uint8_t vox_blood_material = MAT(MT_FOOD); /* deep red */
@@ -595,6 +599,8 @@ static void hero_impact(const ent_t *e, death_blow_t blow) {
         [DEATH_CLAW]  = { MT_RED,    28, 25,  0, 17 },
         [DEATH_CUT]   = { MT_RED,    25, 12,  0, 12 },
         [DEATH_SLICES]= { MT_RED,    24, 15,  0, 10 },
+        [DEATH_FLATTEN] = { MT_RED, 22, 19, 6, 4 },
+        [DEATH_DART] = { MT_RED, 6, 5, 6, 5 },
         [DEATH_CRUSH] = { MT_RED,    22, 19,  6,  4 },
         [DEATH_PIERCE] = { MT_RED,    20,  6, 32,  8 },
         [DEATH_DAGGER] = { MT_RED,     9,  6,  2,  6 },
@@ -654,6 +660,7 @@ int vox_enemy_pose_ticks(death_style_t style) {
 
 int vox_hero_death_ticks(death_style_t style) {
     static const uint8_t ticks[DEATH_STYLE_COUNT] = {
+        [DEATH_FLATTEN] = 32, [DEATH_DART] = 22,
         [DEATH_CLAW] = 13, [DEATH_PIERCE] = 15, [DEATH_DRAIN] = 26,
         [DEATH_FLAME] = 48, [DEATH_FROST] = 56, [DEATH_SPARK] = 32,
         [DEATH_COLLAPSE] = 24, [DEATH_SLICES] = DEATH_SPLIT_TICKS,
@@ -668,7 +675,7 @@ int vox_hero_death_ticks(death_style_t style) {
 }
 
 int vox_death_articulated(death_style_t style) {
-    return style == DEATH_CRUSH || style == DEATH_CUT || style == DEATH_DAGGER ||
+    return style == DEATH_FLATTEN || style == DEATH_CRUSH || style == DEATH_CUT || style == DEATH_DAGGER ||
            style == DEATH_SPEAR || style == DEATH_ARROW_SHOT ||
            vox_death_elemental(style);
 }
@@ -722,6 +729,17 @@ static void death_tip(int age, int first, int last, int dx, int dy, int *x, int 
 
 void vox_death_pose(death_blow_t blow, int age, int height, int hero, int *x, int *y, int *z) {
     int cut = (height + 2) / 3;
+    if (blow.style == DEATH_FLATTEN) {
+        int compression = ramp(age, 0, 9, 7) - ramp(age, 9, 15, 2) + ramp(age, 15, 30, 2);
+        *z = (*z * (8 - compression)) / 8;
+        return;
+    }
+    if (hero && blow.style == DEATH_COLLAPSE) {
+        *z -= ramp(age, 0, 10, 4);
+        if (*z < 0) *z = 0;
+        death_tip(age, 9, 24, blow.dx, blow.dy, x, y, z);
+        return;
+    }
     if (blow.style == DEATH_FLAME) {
         int lean = age < 27 ? ((age / 4) & 1 ? 1 : -1) : 0;
         if (*z >= height / 2) {
@@ -884,6 +902,7 @@ static void break_body(const ent_t *e, const vcol_t model[CELL][CELL], death_blo
         [DEATH_CUT]    = { 1,  0,   0 },
         [DEATH_SLICES] = { 1,  0,   1 },
         [DEATH_CRUSH]  = { 3,  2, -15 },
+        [DEATH_FLATTEN] = { 4, 0, 6 },
         [DEATH_PIERCE] = { 1, 25,   4 },
         [DEATH_DRAIN]  = { 0,  0,  -9 },
         [DEATH_FLAME]  = { 2,  1,  15 },
@@ -923,7 +942,7 @@ static void break_body(const ent_t *e, const vcol_t model[CELL][CELL], death_blo
                     int vy = (2 * y - 7) * breakup[style].spread + blow.dy * push
                              + (int)(chance() & 7) - 3;
                     int vz = breakup[style].rise + (int)(chance() & 7);
-                    int kind = style == DEATH_FLAME ? PART_SMALL : PART_CHUNK;
+                    int kind = style == DEATH_FLAME && !preview && e->kind ? PART_SMALL : PART_CHUNK;
                     if (style == DEATH_FLAME && ((x + y) & 3) == 0)
                         material = MAT(MT_ORANGE);
                     unsigned band = z >= 9 ? 2 : z >= 3 ? 1 : 0;
@@ -985,6 +1004,20 @@ static int drift_toward(int difference, int speed) {
     return difference < -speed ? -speed : difference > speed ? speed : difference;
 }
 
+/* An eighth of a turn in eight steps. Use the launch velocity for a
+ * reproducible spin without consuming any of Rogue's random sequence. */
+static unsigned flying_spin(const part_t *p) {
+    int step = 1 + ((p->vx ^ p->vy) & 1);
+    if (p->vx < p->vy) step = -step;
+    return ((PART_LIFE + PART_REST - p->life) * step) & 31;
+}
+
+unsigned vox_piece_spin(int i) {
+    const part_t *p = &parts[i];
+    if (p->chunk != PART_CHUNK) return 0;
+    return p->life <= 2 * PART_REST ? (unsigned)p->vx & 31 : flying_spin(p);
+}
+
 static void parts_animate(void) {
     for (int i = 0; i < n_parts; ) {
         part_t *p = &parts[i];
@@ -1033,7 +1066,26 @@ static void parts_animate(void) {
             }
         } else if (p->z <= floor && p->vz <= 0) {
             p->z = (int16_t)floor;
-            if (p->life > rest) p->life = (uint8_t)rest;
+            if (p->life > rest) {
+                /* No horizontal integration after landing. Save the last
+                 * angle in the retired velocity byte. */
+                if (p->chunk == PART_CHUNK) {
+                    p->vx = (int8_t)flying_spin(p);
+#ifdef ENCOUNTER
+                    /* Record first contact in simulation order, even when
+                     * several ticks run between pictures. The retired Y
+                     * velocity travels with the cube during compaction. */
+                    if (parts == preview_parts && preview_chunks) {
+                        int rank = 10 * ++preview_landed - 6 * preview_chunks;
+                        if ((p->pixel & ~7u) == MAT(MT_ORANGE) && preview_flame)
+                            p->pixel = MAT(MT_SHADOW) + 1;
+                        p->vy = rank <= 0 ? 0 : rank > preview_chunks ? VOX_DISSOLVE_TICKS + 1 :
+                            (rank * VOX_DISSOLVE_TICKS + preview_chunks - 1) / preview_chunks;
+                    }
+#endif
+                }
+                p->life = (uint8_t)rest;
+            }
         }
         stale_part(p);
         i++;
@@ -1050,6 +1102,9 @@ void vox_preview_begin(int kind, int face, int x, int y, death_blow_t blow,
     n_parts = preview_part_count;
     if (age < 0 || age < preview_tick) {
         preview_tick = -1;
+#ifdef ENCOUNTER
+        preview_chunks = preview_landed = 0;
+#endif
         n_parts = 0;
         preview_seed = 12345;
     }
@@ -1063,11 +1118,34 @@ void vox_preview_begin(int kind, int face, int x, int y, death_blow_t blow,
         }
         if (t == release) {
             if (blow.style == DEATH_CRUSH) pool_pop(&target);
-            else break_body(&target, model, blow);
+            else {
+#ifdef ENCOUNTER
+                int before = n_parts;
+#endif
+                break_body(&target, model, blow);
+#ifdef ENCOUNTER
+                preview_chunks = kind ? 0 : n_parts - before;
+                preview_flame = blow.style == DEATH_FLAME;
+                preview_landed = 0;
+#endif
+            }
         }
         parts_animate();
     }
 }
+
+#ifdef ENCOUNTER
+int vox_piece_visible(int i, int dissolve) {
+    const part_t *p = &parts[i];
+    return p->life > 2 * PART_REST || p->vy > dissolve;
+}
+
+int vox_settle_age(int age) {
+    /* Release itself advances the simulation once. */
+    enum { LAST = PART_LIFE - PART_REST - 1 };
+    return age < LAST ? age : LAST;
+}
+#endif
 
 void vox_preview_end(void) {
     preview_part_count = n_parts;
@@ -1676,6 +1754,30 @@ void vox_palette(int light) {
     }
 }
 
+
+#ifdef ENCOUNTER
+/* Only the pool uses slots 2..4. Desaturate even red equipment and
+ * monsters, then dim the pool along with the rest of the final image. */
+void vox_encounter_palette(int light, int cold) {
+    volatile uint16_t *cram = &MARS_CRAM;
+    cram[2] = COLOR(12 * light / VOX_FULL_LIGHT, 0, light / VOX_FULL_LIGHT);
+    cram[3] = COLOR(22 * light / VOX_FULL_LIGHT, light / VOX_FULL_LIGHT, 3 * light / VOX_FULL_LIGHT);
+    cram[4] = COLOR(30 * light / VOX_FULL_LIGHT, 4 * light / VOX_FULL_LIGHT, 5 * light / VOX_FULL_LIGHT);
+    for (int m = 1; m < MT_COUNT; m++) {
+        int r = mat_rgb[m][0], g = mat_rgb[m][1], b = mat_rgb[m][2];
+        int grey = (3 * r + 6 * g + b) / 10;
+        r += (grey - r) * cold / 16;
+        g += (grey - g) * cold / 16;
+        b += (grey - b) * cold / 16;
+        for (int s = 0; s < N_SHADES; s++) {
+            int k = light * (s + 2);
+            cram[MAT(m) + s] = COLOR(r * k / (9 * VOX_FULL_LIGHT),
+                                     g * k / (9 * VOX_FULL_LIGHT),
+                                     b * k / (9 * VOX_FULL_LIGHT));
+        }
+    }
+}
+#endif
 
 /* The graveyard borrows palette slots while the dungeon is off screen. */
 void vox_graveyard_palette(int light) {

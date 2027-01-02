@@ -15,6 +15,9 @@ extern void game_frame(void);
 extern void game_blank(void);
 extern void game_death(death_blow_t blow);
 extern void game_graveyard(void);
+#ifdef ENCOUNTER
+extern void game_encounter(int attacker, death_style_t style);
+#endif
 extern void game_graveyard_fade(void);
 extern void game_epitaph_exit(void);
 extern volatile int game_restart_intro;
@@ -1144,11 +1147,16 @@ static int command_key(void) {
 	return '.';
 #endif
 #endif
-#if defined(PERSP) && defined(BESTIARY_PREVIEW)
+#if defined(PERSP) && (defined(BESTIARY_PREVIEW) || defined(ENCOUNTER_DEMO))
 	static int opened;
 	if(!opened) {
 		opened = 1;
+#ifdef ENCOUNTER_DEMO
+		game_encounter(-1, DEATH_CLAW);
+		prev_pad = MARS_SYS_COMM8;  /* B exits without also searching. */
+#else
 		show_bestiary();
+#endif
 		compose_hud();
 		text_commit();
 		idle_since = MARS_SYS_COMM12;
@@ -1283,9 +1291,14 @@ static int page_lines, page_cols;
 
 static int dying, death_acknowledged;
 
-void plat_death(death_blow_t blow) {
+void plat_death(death_blow_t blow, int attacker) {
 	dying = 1;
+#ifdef ENCOUNTER
+	game_encounter(attacker, blow.style);
+#else
+	(void)attacker;
 	game_death(blow);
+#endif
 }
 
 static void show_headstone(const unsigned char *cells) {

@@ -45,7 +45,25 @@ typedef struct {
     uint8_t distant_top;  /* one colour for the whole top, or 0 for none */
 } pcell_t;
 typedef char pcell_is_a_line[sizeof(pcell_t) == 16 ? 1 : -1];
-extern pcell_t persp_cells[MAP_H][MAP_W];
+/* Close-ups have no dungeon to raycast. Reuse its cell storage until
+ * persp_bestiary_end rebuilds the room, including the visibility runs. */
+typedef struct {
+    int32_t depth, side;
+    int16_t z;
+    uint16_t next;
+    uint8_t material, spin;
+} shard_t;
+typedef union {
+    pcell_t room[MAP_H][MAP_W];
+    struct {
+        shard_t cubes[VOX_PREVIEW_PARTS];
+        uint16_t head[256];
+    } debris;
+} view_storage_t;
+typedef char debris_fits_room[sizeof(view_storage_t) == sizeof(pcell_t) * MAP_H * MAP_W ? 1 : -1];
+extern view_storage_t view_storage;
+#define persp_cells view_storage.room
+void persp_draw_debris(int lo, int hi);
 
 /* By fine row, focal over how far the row is under the horizon, Q31: what
  * a height under the eye is multiplied by for the depth of level ground
@@ -72,6 +90,9 @@ void poly_init(void);
  * nothing, and the rays should. */
 int poly_frame(void);
 void poly_bestiary(const vmodel_t *plinth, int cx, int cy, int zoom, const vox_creature_t *actor);
+#ifdef ENCOUNTER
+void poly_encounter(int cx, int cy, const uint8_t *floor, const vox_creature_t *actors, int count, int pool);
+#endif
 void poly_secondary(void);
 #endif
 

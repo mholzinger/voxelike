@@ -21,7 +21,8 @@
 # above, a voxel a character. Each group is a row across the creature, in
 # the columns of the front view, and the back row comes first. Any shape
 # can be drawn this way, and it is how tools/voxedit.py (make edit) writes
-# a model it has changed. A model's layers are all one way or all the other.
+# a model it has changed. Use either format on each layer.
+# For a forward head, paint eyes only on the foremost occupied row.
 
 = @ hero
 ..hhhh.. ..####.. ..hhhh.. 00000000
@@ -70,7 +71,7 @@ aaaaaaaa ...##...
 = D dragon
 .g....g. ......##
 .gggggg. .....###
-.gyggyg. .....###
+........ ........ ........ ........ ........ .gggggg. .gggggg. .gyggyg.
 .gggggg. .....###
 ..gwwg.. ....####
 c.gggg.c ..######
@@ -225,7 +226,7 @@ g.aaaa.g ...##...
 = Q quagga
 .n....n. ......#.
 .nnnnnn. .....###
-.nknnkn. .....###
+........ ........ ........ ........ ........ .nnnnnn. .nnnnnn. .nknnkn.
 .nnttnn. .....###
 ..tttt.. .#######
 ..tntn.. .#######
@@ -236,7 +237,7 @@ g.aaaa.g ...##...
 
 = R rattlesnake
 ...oo... ...##...
-..koko.. ..####..
+........ ........ ..oooo.. ..oooo.. ..oooo.. ..koko.. ........ ........
 ...oo... ...##...
 ...oo... ...##...
 .oooooo. .######.
@@ -245,7 +246,7 @@ oonoonoo ########
 
 = S snake
 ..gg.... .....##.
-.kggk... .....##.
+........ ........ ........ ........ ........ .gggg... .kggk... ........
 ..gg.... .....##.
 ..gg.... ....###.
 ..gggggg .######.
@@ -272,7 +273,7 @@ g.gggg.g ..####..
 ...w.... ......#.
 .a.w..a. ......#.
 .aaaaaa. .....###
-.araara. .....###
+........ ........ ........ ........ ........ .aaaaaa. .aaaaaa. .araara.
 .aaaaaa. .....###
 ..aaaa.. .#######
 ..aaaa.. .#######

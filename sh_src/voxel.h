@@ -166,6 +166,12 @@ void vox_forget(void);
 /* Light the 32X picture from black to full brightness. */
 #define VOX_FULL_LIGHT 16
 void vox_palette(int light);
+#ifdef ENCOUNTER
+enum { VOX_DISSOLVE_TICKS = 60 };
+int vox_piece_visible(int i, int dissolve);
+int vox_settle_age(int age);
+void vox_encounter_palette(int light, int cold);
+#endif
 void vox_graveyard_palette(int light);
 
 #endif

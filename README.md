@@ -18,7 +18,10 @@ from the ares emulator, not yet from hardware.
 
 ```
 export MARSDEV=/path/to/marsdev/mars
-make            # rom/voxelike.32x: the game
+make ENCOUNTER=2            # the release game with cinematic deaths
+make ENCOUNTER=2 BESTIARY=1 # start in the unlocked Bestiary
+make ENCOUNTER=1            # start in the Requiem showcase
+make                        # game without cinematic deaths
 make FLAT=1     # the flat view alone, without the 3D renderer
 make STATS=1    # show frames a second and the time to draw one
 make BENCH=7    # the same 256 frames every run, for timing (tools/mbench.sh)
@@ -38,11 +41,11 @@ make ship       # release what is on development: shows it, asks, pushes main
 ```
 
 Run `make ship` from `development` to review the next release and
-advance `main`. GitHub Actions builds both the regular game and the
-unlocked Bestiary with the prebuilt Marsdev toolchain. The version
+advance `main`. GitHub Actions builds the game, unlocked Bestiary
+and Requiem showcase with the prebuilt Marsdev toolchain. The version
 combines `VERSION` with the next tag number. Add notes in
 `release-notes/<version>.md` or the workflow uses the commit log.
-GitHub gets both ROMs and their checksums. The itch.io channel gets
+GitHub gets all three ROMs and their checksums. The itch.io channel gets
 the regular game when publishing is configured. Development builds
 are available as workflow artifacts.
 
@@ -856,9 +859,64 @@ loose fragments move at half speed in that view.
 The Bestiary borrows temporary dungeon model storage for up to 960
 body voxels and 96 impact particles. Each solid, non-shadow voxel of
 the final pose gets a trajectory, including any gear still in that
-pose. The fragments use small shaded screen blocks. Pummel and Mace
+pose. The fragments spin around their vertical axes in flight and
+keep their landing angles on the floor. Pummel and Mace
 keep their pool effect. Dungeon combat keeps its 96-particle limit
 and samples the body as before.
+
+### Phase 9 fatal encounters
+
+Use `make ENCOUNTER=2` to stage every fatal outcome reported by Rogue.
+The hero wears the current equipment. A monster uses its own attack
+poses, including a dragon firing from range and an ice monster causing
+hypothermia. Trolls and yetis compress the hero before a low burst.
+Arrow and dart traps and the hero's reflected bolts enter from off
+screen. Starvation gets a solitary collapse and a slow pullback without
+a blood pool. Rogue retains the original death cause, score and epitaph.
+Use `make` for the regular game without the close-ups.
+
+Use `make ENCOUNTER=1` for a looping showcase before the first turn.
+Left and Right change scenes, A or Start replays the current scene,
+and B enters the dungeon. The graveyard runs to completion. The order
+is dragon fire, hypothermia, crushing, arrow, dart, lightning, starvation,
+reflected ice, reflected flame and a kestrel strike. Both builds require
+the default textured polygon renderer. The backdrop flashes white on
+entry.
+
+At 60 Hz the close-up lasts about eight seconds. The camera pushes in on
+contact and holds for 12 video ticks. It follows the hero's recoil
+and the first ten slow-motion particle steps. The closing shot frames
+the fallen hero and any surviving attacker together. All cubes remain visible in
+flight. The first 60% to land disappear on contact. The next 10%
+dissolve over one second, and the last 30% stay through the final
+hold. Landing order follows physics ticks and leaves Rogue's random
+state alone. Flames turn to ash on contact. The scene drains to
+grayscale except for the red pool when present. The
+finished frame stays on screen for 120 video ticks, then fades to
+black over 48 ticks using palette updates alone before the graveyard.
+
+The scene stages both actors on a separate stone floor. The two SH-2s
+draw a shared 320×224 view. A single
+projected grid covers both actors. The floor and growing pool use
+the remaining grid storage. Palette entries 2–4 supply the pool's
+three reds independently of monster and equipment colors.
+The Bestiary particle system breaks up the dressed hero at the end of
+the recoil. The clock advances in video ticks so slower renders skip
+intermediate poses.
+
+### Drawing loose cubes
+
+The perspective renderer projects the eight corners of each body
+fragment. The top and both visible sides share vertical edges. The
+rotation comes from flight time and launch velocity and uses no extra
+random draws. Fine impact spray still uses small dots.
+
+During polygon close-ups the SH-2s share a back-to-front list in the
+temporary dungeon cell storage. Depth is grouped in quarter-voxel
+intervals. This is approximate where cubes intersect, and fragments
+overlay the standing actor. The regular dungeon keeps its own map.
+Run the clipping and band tests with the compiler command at the top
+of `tools/test_debris.c`.
 
 ## Text
 

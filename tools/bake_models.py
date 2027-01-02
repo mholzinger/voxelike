@@ -68,8 +68,6 @@ def read_creatures(path, keys):
     for ch, c in creatures.items():
         if not 0 < len(c["layers"]) <= MAX_LAYERS:
             die(f"{path}: '{ch}' has {len(c['layers'])} layers, limit is {MAX_LAYERS}")
-        if len({len(layer) == CELL for layer in c["layers"]}) > 1:
-            die(f"{path}: '{ch}' has layers drawn both ways: all as views, or all as rows from above")
     return creatures
 
 
@@ -126,15 +124,17 @@ def bake(creature, keys):
 def solid(creature, keys, keep_height=False):
     """Return cols[x][y]: the materials of a column, bottom first."""
     layers = creature["layers"]
-    rows = len(layers[0]) == CELL         # drawn from above, a voxel at a time
-    while not rows and not keep_height and layers and not layers[-1][0].strip("."):
-        layers = layers[:-1]              # hovering: set it down
+    # Only blank silhouette layers stand for hovering. An explicit grid
+    # can have an empty back row and still contain a face at the front.
+    while (not keep_height and layers and len(layers[-1]) != CELL
+           and not layers[-1][0].strip(".")):
+        layers = layers[:-1]
     height = len(layers)
     cols = [[[] for _ in range(CELL)] for _ in range(CELL)]
 
     for z in range(height):
         layer = layers[height - 1 - z]
-        if rows:
+        if len(layer) == CELL:
             for x in range(CELL):
                 for y in range(CELL):
                     if layer[y][x] != ".":

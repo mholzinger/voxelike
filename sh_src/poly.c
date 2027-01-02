@@ -80,6 +80,10 @@ static struct {
     int repeat;                            /* one if each row spans two scanlines */
     const vmodel_t *plinth;                 /* set only for a Bestiary frame */
     int detail;                            /* shade individual voxel edges in zoom */
+#ifdef ENCOUNTER
+    const uint8_t *stage_floor;
+    int pool;
+#endif
     int n_seen;
 } frame;
 static struct {
@@ -1194,6 +1198,82 @@ static void preview_faces(const vcol_t model[CELL][CELL], int face, int offset,
     }
 }
 
+#ifdef ENCOUNTER
+/* The first 25 rows hold the two actors' shared voxel lattice. The
+ * remainder holds the tiled floor and the pool beneath the debris. */
+enum { STAGE_ROWS = 3 * CELL + 1, TILES = 7, PITCH = TILES + 1, POOL_PITCH = 13 };
+#define STAGE_GRID (corner_grid + STAGE_ROWS * (CELL + 1))
+#define POOL_GRID (STAGE_GRID + PITCH * PITCH)
+typedef char stage_fits[STAGE_ROWS * (CELL + 1) + PITCH * PITCH + POOL_PITCH * POOL_PITCH <=
+                        sizeof corner_grid / sizeof *corner_grid ? 1 : -1];
+
+static void stage_grid(corner_t *grid, int pitch, int x0, int y0, int half_steps) {
+    const int32_t s = persp_job.s, c = persp_job.c;
+    int32_t dt = half_steps * c / 2, du = half_steps * s / 2;
+    for (int y = 0; y < pitch; y++) {
+        int32_t ry = y0 * 65536 + y * half_steps * 32768 - persp_job.ey;
+        int32_t rx = x0 * 65536 - persp_job.ex;
+        int32_t t = mul16(rx, c) + mul16(ry, s);
+        int32_t u = mul16(ry, c) - mul16(rx, s);
+        corner_t *at = grid + y * pitch;
+        for (int x = 0; x < pitch; x++, t += dt, u -= du) {
+            uint32_t scale = t < frame.near / 2 ? 0 : scale_at(t);
+            at[x].scale = scale;
+            at[x].x = FB_W / 2 + (int32_t)(((int64_t)u * scale) >> 32);
+        }
+    }
+}
+
+/* One floor quad per uninterrupted strip of colour. */
+static void stage_pool(int lo, int hi) {
+    static const char stain[12][13] = {
+        "000022200020",
+        "020233322000",
+        "002343333200",
+        "022433333320",
+        "023333333322",
+        "233333333332",
+        "233333333320",
+        "022333333320",
+        "002333334220",
+        "023334432002",
+        "002222220000",
+        "000000000200"
+    };
+    int left = 6 - frame.pool, right = 6 + frame.pool;
+    for (int y = left; y < right; y++) {
+        const corner_t *a = POOL_GRID + y * POOL_PITCH, *d = a + POOL_PITCH;
+        for (int x = left; x < right;) {
+            int start = x;
+            int colour = stain[y][x++] - '0';
+            while (x < right && stain[y][x] == stain[y][start]) x++;
+            if (colour) quad(a + start, 1, a + x, 1, d + x, 1, d + start, 1, colour, lo, hi);
+        }
+    }
+}
+
+static void stage_floor(int lo, int hi) {
+    tex_t *tex = &tex_of[lo != 0];
+    tex->z = -1;
+    for (int y = 0; y < TILES; y++) {
+        for (int x = 0; x < TILES; x++) {
+            const corner_t *a = STAGE_GRID + y * PITCH + x, *d = a + PITCH;
+            int dx = x - TILES / 2, dy = y - TILES / 2;
+            int radius = dx * dx + dy * dy;
+            if (radius <= 2) {
+                tex_for(tex, frame.stage_floor, frame.stage_floor, 4 - radius, 1);
+                quad_as(a, 1, a + 1, 1, d + 1, 1, d, 1, 0, lo, hi, tex);
+            } else {
+                /* Use solid spans in the penumbra, leaving the detailed
+                 * texture samples for the lit centre of the floor. */
+                unsigned shade = (radius <= 5 ? 2 : radius <= 10 ? 1 : 0) + ((x + y) & 1);
+                quad(a, 1, a + 1, 1, d + 1, 1, d, 1, vox_stone_material + shade, lo, hi);
+            }
+        }
+    }
+}
+#endif
+
 /* One CPU's half of the picture: the ground, then what stands on it.
  * Along each axis the cells on the far side of the eye's own come first,
  * working toward it, and then those on the near side, working back to
@@ -1201,6 +1281,24 @@ static void preview_faces(const vcol_t model[CELL][CELL], int face, int offset,
 static void draw(int lo, int hi) {
     tex_t *tex = 0;
     if (OFF(8)) return;
+#ifdef ENCOUNTER
+    if (frame.stage_floor) {
+        stage_floor(lo, hi);
+        if (frame.pool) stage_pool(lo, hi);
+        /* Ground contact stays on the floor when the hero recoils. */
+        for (int i = 0; i < frame.n_seen; i++) {
+            int y = seen[i].c.y - frame.y0 * CELL;
+            const corner_t *a = corners_row(y + 2), *d = corners_row(y + 6);
+            quad(a + 1, 1, a + 7, 1, d + 7, 1, d + 1, 1, vox_shadow_material + 4, lo, hi);
+        }
+        for (int i = 0; i < frame.n_seen; i++) {
+            const vox_creature_t *c = &seen[i].c;
+            preview_faces(seen[i].model, c->face, c->y - frame.y0 * CELL, 1 + c->z, lo, hi);
+        }
+        persp_draw_debris(lo, hi);
+        return;
+    }
+#endif
     if (frame.plinth) {
         /* Both bands paint the stand first. The attacker can extend
          * beyond its footprint without being cut into terrain cells. */
@@ -1209,6 +1307,7 @@ static void draw(int lo, int hi) {
             const vox_creature_t *c = &seen[0].c;
             preview_faces(seen[0].model, c->face, c->y - frame.y0 * CELL, 1, lo, hi);
         }
+        persp_draw_debris(lo, hi);
         return;
     }
 #if TEXTURED
@@ -1359,6 +1458,9 @@ static void begin_frame(int boundary) {
     frame.repeat = FB_H == VIEW_H;
     frame.horizon = persp_job.horizon * (2 - frame.repeat);
     frame.split = boundary;
+#ifdef ENCOUNTER
+    frame.stage_floor = 0;
+#endif
     /* The divider takes a signed dividend: the focal length goes as far
      * up as leaves it one, and the depth comes down to match. */
     frame.up = 23;
@@ -1397,6 +1499,28 @@ void poly_bestiary(const vmodel_t *plinth, int cx, int cy, int zoom, const vox_c
     preview_grid(CELL + (actor ? actor->y - cy * CELL : 0));
     draw_bands();
 }
+
+#ifdef ENCOUNTER
+void poly_encounter(int cx, int cy, const uint8_t *floor, const vox_creature_t *actors, int count, int pool) {
+    begin_frame(FB_W / 2);
+    frame.stage_floor = floor;
+    frame.pool = pool;
+    frame.detail = 1;
+    frame.x0 = cx;
+    frame.y0 = cy;
+    frame.n_seen = count;
+    /* The two footprints meet on a Y plane. Draw the far side first. */
+    for (int i = 0; i < count; i++) {
+        const vox_creature_t *actor = &actors[count > 1 && frame.eye_y < actors[1].y ? count - 1 - i : i];
+        seen[i].c = *actor;
+        seen[i].model = persp_creature_model(actor, &seen[i].runs);
+    }
+    preview_grid(STAGE_ROWS - 1);
+    stage_grid(STAGE_GRID, PITCH, (cx - TILES / 2) * CELL, (cy + 1 - TILES / 2) * CELL, 2 * CELL);
+    if (pool) stage_grid(POOL_GRID, POOL_PITCH, cx * CELL - 5, cy * CELL + 12, 3);
+    draw_bands();
+}
+#endif
 
 int poly_frame(void) {
 #ifdef POLY_PROF

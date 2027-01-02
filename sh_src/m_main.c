@@ -1100,6 +1100,128 @@ void game_bestiary_end(void) {
 	cam_snap = 1;
 	anim_tick = MARS_SYS_COMM12;
 }
+
+#ifdef ENCOUNTER
+/* Vblank clock keeps the choreography independent of rendering speed. */
+static int scene_mix(int t, int begin, int end) {
+	return ease_mix(clamp(t - begin, 0, end - begin) * 256 / (end - begin));
+}
+
+/* Indices zero and one are the ray and polygon backdrops. Leave the
+ * actors and terrain in colour while the old frame is still displayed. */
+static void fatal_flash(void) {
+	volatile uint16_t *palette = &MARS_CRAM;
+	wait_vblank();
+	palette[0] = palette[1] = COLOR(31, 31, 31);
+	wait_vblank();
+	wait_vblank();
+}
+
+/* A negative attacker requests the showcase. Zero is a real solo death. */
+void game_encounter(int attacker, death_style_t style) {
+	static const struct { int kind; death_style_t style; } scenes[] = {
+		{ 'D'-'A'+1, DEATH_FLAME }, { 'I'-'A'+1, DEATH_FROST },
+		{ 'T'-'A'+1, DEATH_FLATTEN }, { 0, DEATH_ARROW_SHOT },
+		{ 0, DEATH_DART }, { 0, DEATH_SPARK }, { 0, DEATH_COLLAPSE },
+		{ 0, DEATH_FROST }, { 0, DEATH_FLAME }, { 'K'-'A'+1, DEATH_CLAW }
+	};
+	enum { SCENES = sizeof scenes / sizeof scenes[0] };
+	int demo = attacker < 0, scene = 0;
+	if (style == DEATH_CRUSH) style = DEATH_FLATTEN;
+	int armor = vox_hero_armor, weapon = vox_hero_weapon;
+	if (demo) {
+		vox_hero_armor = 7;
+		vox_hero_weapon = 1;
+	} else {
+		update_hero_gear();
+	}
+	text_begin();
+	text_commit();
+	vox_encounter_palette(VOX_FULL_LIGHT, 0);
+	fatal_flash();
+	int last = -1, light = VOX_FULL_LIGHT, cold = 0;
+	uint16_t held = MARS_SYS_COMM8;
+	uint32_t start = MARS_SYS_COMM12;
+	for (;;) {
+		uint16_t pad = MARS_SYS_COMM8, press = pad & ~held;
+		held = pad;
+		if (demo && (press & SEGA_CTRL_B)) break;
+		if (demo && (press & (SEGA_CTRL_LEFT | SEGA_CTRL_RIGHT | SEGA_CTRL_A | SEGA_CTRL_START))) {
+			if (press & SEGA_CTRL_LEFT) scene = scene ? scene - 1 : SCENES - 1;
+			if (press & SEGA_CTRL_RIGHT) scene = (scene + 1) % SCENES;
+			start = MARS_SYS_COMM12;
+			last = -1;
+		}
+		if (demo) {
+			attacker = scenes[scene].kind;
+			style = scenes[scene].style;
+		}
+		int elapsed = (int)(MARS_SYS_COMM12 - start);
+		/* Even a slow render must show the exact contact pose. Hold the
+		 * displayed buffer and keep polling the pad during hit stop. */
+		int t = clamp(elapsed - clamp(elapsed - STRIKE_AT, 0, HIT_STOP), 0, SCENE_END);
+		if (t == STRIKE_AT && last == t) {
+			wait_vblank();
+			continue;
+		}
+		/* Render the last camera position exactly once. Start the hold
+		 * on the flip, even if a heavy debris frame ran long. */
+		if (last >= PORTRAIT_AT) {
+			int next = VOX_FULL_LIGHT - scene_mix(t, FADE_AT, SCENE_END) / 16;
+			if (next != light) vox_encounter_palette(light = next, 16);
+			if (t < SCENE_END) {
+				wait_vblank();
+				continue;
+			}
+			if (!demo) {
+				blanked = 1;
+				return;
+			}
+			game_graveyard();
+			game_graveyard_fade();
+			scene = (scene + 1) % SCENES;
+			start = MARS_SYS_COMM12;
+			light = last = -1;
+			continue;
+		}
+		if (t > PORTRAIT_AT) t = PORTRAIT_AT;
+		int push = scene_mix(t, 0, 76), orbit = scene_mix(t, BREAK_AT, PORTRAIT_AT);
+		int kick = t < STRIKE_AT ? 0 : 256 - scene_mix(t, STRIKE_AT, STRIKE_AT + 18);
+		uint16_t yaw = 0x6400 + 0x2c00 * push / 256 + 0x0d00 * orbit / 256;
+		int pull = -65 - 194 * push / 256 - 13 * kick / 256
+		           + 45 * scene_mix(t, BREAK_AT - 6, TRACK_AT) / 256;
+		if (style == DEATH_COLLAPSE)
+			pull = -115 - 140 * push / 256 + 170 * orbit / 256;
+		int next_cold = scene_mix(t, TRACK_AT, PORTRAIT_AT) / 16;
+		if (light != VOX_FULL_LIGHT || next_cold != cold) {
+			light = VOX_FULL_LIGHT;
+			cold = next_cold;
+			vox_encounter_palette(light, cold);
+		}
+		if (style != DEATH_COLLAPSE && last < 74 && t >= 74) sfx(SFX_SWING);
+		if (style != DEATH_COLLAPSE && last < STRIKE_AT && t >= STRIKE_AT) sfx(SFX_HURT);
+		if (last < BREAK_AT && t >= BREAK_AT) sfx(SFX_BURST);
+		sfx_flush();
+		uint16_t before = frt_read();
+		persp_encounter((uint16_t *)&MARS_FRAMEBUFFER, t, yaw, pull, attacker, style);
+		game_render_ticks = (uint16_t)(frt_read() - before);
+		swapBuffers();
+		if (last < 10) {
+			int white = 31 * clamp(10 - t, 0, 10) / 10;
+			volatile uint16_t *palette = &MARS_CRAM;
+			palette[0] = palette[1] = COLOR(white, white, white);
+		}
+		last = t;
+		if (t == PORTRAIT_AT) start = MARS_SYS_COMM12 - (PORTRAIT_AT + HIT_STOP);
+	}
+	vox_hero_armor = armor;
+	vox_hero_weapon = weapon;
+	vox_palette(VOX_FULL_LIGHT);
+	blanked = 0;
+	game_bestiary_end();
+}
+#endif
+
 #endif
 
 #if defined(PERSP) && !defined(BOT) && !defined(BENCH)
@@ -1358,7 +1480,7 @@ static void enter_dungeon(void) {
 		swapBuffers();
 		if(!reveal && t == pull_at) {
 			/* The fully raised hero stays on screen until the D-pad moves. */
-#ifndef BESTIARY_PREVIEW
+#if !defined(BESTIARY_PREVIEW) && !defined(ENCOUNTER_DEMO)
 			while(!game_entry_direction()) wait_vblank();
 #endif
 			entered = MARS_SYS_COMM12 - pull_at;

@@ -111,6 +111,13 @@ endif
 # (sh_src/poly.c), and the rays draw only the scripted scenes. make POLY=1
 # is the polygons in flat colours, and make POLY= is the rays for everything.
 POLY ?= 2
+ifneq ($(filter 1 2,$(ENCOUNTER)),)
+ifneq ($(PERSP):$(POLY),1:2)
+$(error ENCOUNTER needs PERSP=1 POLY=2)
+endif
+port/rogue_port.o: RGFLAGS += -DENCOUNTER
+SHCCFLAGS += -DENCOUNTER $(if $(filter 1,$(ENCOUNTER)),-DENCOUNTER_DEMO)
+endif
 ifeq ($(BESTIARY),1)
 SHCCFLAGS += -DBESTIARY_PREVIEW
 endif
@@ -190,12 +197,12 @@ endif
 endif
 .DEFAULT_GOAL := all
 BOTSTAMP := $(ROMDIR)/.bot-$(if $(BOT),on,off)$(if $(RENDER_TEST),-test$(RENDER_TEST))$(if $(SNAP),-snap$(SNAP))$(if $(TAG),-tag$(TAG))
-PERSPSTAMP := $(ROMDIR)/.persp-$(if $(PERSP),$(PERSP),off)-runtime-camera$(if $(filter 1,$(BESTIARY)),-bestiary)$(if $(GRAVEYARD_CAPTURE),-graveyard-capture)$(if $(FULL_VIEW),-full)$(if $(FOLD_CHECK),-foldcheck)$(if $(RENDER_TEST),-test$(RENDER_TEST))$(if $(RES),-res$(RES))$(if $(STATS),-stats)$(if $(BENCH),-bench$(BENCH))$(if $(ARMOR),-armor$(ARMOR))$(if $(WEAPON),-weapon$(WEAPON))$(if $(POLY),-poly$(POLY))$(if $(SEGA_STILL),-sega$(SEGA_STILL))$(if $(POLY_OFF),-off$(POLY_OFF))$(if $(POLY_PROF),-prof)$(if $(SNAP),-snap$(SNAP))$(if $(TAG),-tag$(TAG))$(if $(HALL_NEAR),-hallnear)$(if $(TERRAIN_ROM),-terrainrom)$(if $(FRINGE_ALL),-fringeall)$(if $(HALL_REACH),-reach$(HALL_REACH))$(if $(HALL_POLY),-hallpoly$(HALL_POLY))$(if $(POLYBENCH),-polybench$(POLYBENCH)-$(EYE)-$(COUNT)-$(ACTORS)-$(SPLIT)-$(SOFT)-$(SHATTER)-$(TEX))
+PERSPSTAMP := $(ROMDIR)/.persp-$(if $(PERSP),$(PERSP),off)-runtime-camera$(if $(filter 1 2,$(ENCOUNTER)),-encounter$(ENCOUNTER))$(if $(filter 1,$(BESTIARY)),-bestiary)$(if $(GRAVEYARD_CAPTURE),-graveyard-capture)$(if $(FULL_VIEW),-full)$(if $(FOLD_CHECK),-foldcheck)$(if $(RENDER_TEST),-test$(RENDER_TEST))$(if $(RES),-res$(RES))$(if $(STATS),-stats)$(if $(BENCH),-bench$(BENCH))$(if $(ARMOR),-armor$(ARMOR))$(if $(WEAPON),-weapon$(WEAPON))$(if $(POLY),-poly$(POLY))$(if $(SEGA_STILL),-sega$(SEGA_STILL))$(if $(POLY_OFF),-off$(POLY_OFF))$(if $(POLY_PROF),-prof)$(if $(SNAP),-snap$(SNAP))$(if $(TAG),-tag$(TAG))$(if $(HALL_NEAR),-hallnear)$(if $(TERRAIN_ROM),-terrainrom)$(if $(FRINGE_ALL),-fringeall)$(if $(HALL_REACH),-reach$(HALL_REACH))$(if $(HALL_POLY),-hallpoly$(HALL_POLY))$(if $(POLYBENCH),-polybench$(POLYBENCH)-$(EYE)-$(COUNT)-$(ACTORS)-$(SPLIT)-$(SOFT)-$(SHATTER)-$(TEX))
 # File times here are whole seconds. A stamp waits one out before it is
 # made, so that it is strictly newer than everything the last build left,
 # and everything that depends on the kind of build is made again.
 BOTOBJS   = port/bot.o port/rogue_port.o sh_src/rogue_plat.o sh_src/m_main.o
-PERSPOBJS = sh_src/rogue_plat.o sh_src/m_main.o sh_src/persp.o sh_src/s_main.o sh_src/voxel.o sh_src/polybench.o sh_src/poly.o
+PERSPOBJS = port/rogue_port.o sh_src/rogue_plat.o sh_src/m_main.o sh_src/persp.o sh_src/s_main.o sh_src/voxel.o sh_src/polybench.o sh_src/poly.o
 $(BOTSTAMP):
 	@mkdir -p $(ROMDIR)
 	@rm -f $(ROMDIR)/.bot-*

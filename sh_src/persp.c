@@ -13,6 +13,7 @@ typedef int persp_unit;
 #include "terrain.h"
 #include "../port/plat.h"
 #include "persp_poly.h"
+#include "debris.h"
 
 /* A voxel-space renderer. The world is solid columns on a grid, so each
  * screen column is one ray across the ground: step from grid line to grid
@@ -89,7 +90,7 @@ static uint8_t tops[VOX_MODELS_MAX][CELL * CELL];
 static uint8_t stained_tops[VOX_MODELS_MAX][CELL * CELL];
 
 /* All a ray needs to know about a cell is a pcell_t, one cache line. */
-pcell_t persp_cells[MAP_H][MAP_W];
+view_storage_t view_storage;
 #define cells persp_cells
 
 /* A cell with a creature in it gets a model of its own: the terrain's, with
@@ -1141,39 +1142,140 @@ static inline int effect_stride(void) {
     return STRIDE;
 }
 
-/* Loose voxels are too few and too brief to give the rays something to
- * hit. Each is put where the camera sees it, over the finished picture; one
- * that should be behind a wall shows through it for the moment it lasts. */
+
+/* One reciprocal per projected corner. Interpolate the ray table so the
+ * four corners do not jump independently between quarter-voxel samples. */
+static inline int cube_scale(int t) {
+    unsigned rel = (unsigned)(t - job.t_near), i = rel >> INV_STEP;
+    int a = inv_t[i];
+    if (i == ((unsigned)(job.t_far - job.t_near) >> INV_STEP)) return a;
+    return a - (((a - (int)inv_t[i+1]) * (int)(rel & ((1 << INV_STEP) - 1))) >> INV_STEP);
+}
+
+static void draw_cube(const shard_t *q, int lo, int hi) {
+    /* Q14 sine of a quarter turn. The two diagonals, in the camera's
+     * ground plane, are perpendicular and each spans sqrt(2) voxels. */
+    static const int16_t sine[17] = {
+        0,1606,3196,4756,6270,7723,9102,10394,11585,
+        12665,13623,14449,15137,15679,16069,16305,16384
+    };
+    int phase = q->spin & 15;
+    int cs = sine[16-phase], sn = sine[phase];
+    int dx = (job.c >> 2) * cs + (job.s >> 2) * sn;
+    int dy = (job.c >> 2) * sn - (job.s >> 2) * cs;
+    int a = (dx - dy) >> 13, b = (dx + dy) >> 13;
+    int dt[4] = { -a, b, a, -b }, du[4] = { -b, -a, b, a };
+    cube_point_t p[4];
+    int left = 0, right = 0, height = job.eye_h * 16 - q->z;
+    /* Even the lowest corner is above the screen at eye height.
+     * Unsigned products also cover the long focal length of flat views. */
+    if (height < 16) return;
+    int shift = job.rows == VIEW_H ? 20 : 19;
+    int horizon = job.horizon * (job.rows == VIEW_H ? 1 : 2);
+    for (int i = 0; i < 4; i++) {
+        int depth = q->depth + dt[i];
+        if (depth < job.t_near || depth > job.t_far) return;
+        int scale = cube_scale(depth);
+        p[i].x = STRIDE / 2 + (int)(((int64_t)(q->side + du[i]) * scale) >> 31);
+        p[i].top = horizon + (int)(((uint32_t)(height - 16) * scale) >> shift);
+        p[i].bottom = horizon + (int)(((uint32_t)height * scale) >> shift);
+        if (p[i].x < p[left].x) left = i;
+        if (p[i].x > p[right].x) right = i;
+    }
+    if (p[left].x >= hi || p[right].x <= lo) return;
+    cube_raster((uint8_t *)(job.fb + FB_PIXELS), effect_stride(), job.rows,
+                lo, hi, p, left, right, q->material, q->spin >> 4);
+}
+
+static void position_cube(shard_t *q, int x, int y, int z, unsigned colour, unsigned spin) {
+    int rx = x - job.ex, ry = y - job.ey;
+    q->depth = sh2z_mul(rx, job.c) + sh2z_mul(ry, job.s);
+    q->side = sh2z_mul(ry, job.c) - sh2z_mul(rx, job.s);
+    q->z = z;
+    q->spin = spin;
+    q->material = colour & ~7u;
+}
+
+static void locate_cube(shard_t *q, int i, int px, int py, int pz, unsigned colour) {
+    /* The simulation stores the minimum corner in sixteenths. */
+    position_cube(q, (px + 8) * 4096, (py + 8) * 4096, pz, colour, vox_piece_spin(i));
+}
+
+#ifdef POLY
+static int has_cubes, has_spray;
+
+/* Bucket by distance along the downward view direction. Both CPUs read
+ * the same back-to-front order, including cubes crossing their boundary. */
+static void prepare_debris(int released, int dissolve) {
+    has_cubes = 0;
+    has_spray = !released;
+    if (!released) return;
+    memset(view_storage.debris.head, 0, sizeof view_storage.debris.head);
+    int x, y, z, piece;
+    unsigned colour;
+    for (int i = 0; (piece = vox_piece(i, &x, &y, &z, &colour)); i++) {
+        if (piece != 2) { has_spray = 1; continue; }
+#ifdef ENCOUNTER
+        if (dissolve >= 0 && !vox_piece_visible(i, dissolve)) continue;
+#else
+        (void)dissolve;
+#endif
+        shard_t *q = &view_storage.debris.cubes[i];
+        locate_cube(q, i, x, y, z, colour);
+        int bin = 128 + ((q->depth - job.eye_h * 65536 - z * 4096) >> 14);
+        if (bin < 0) bin = 0;
+        if (bin > 255) bin = 255;
+        q->next = view_storage.debris.head[bin];
+        view_storage.debris.head[bin] = i + 1;
+        has_cubes = 1;
+    }
+}
+
+void persp_draw_debris(int lo, int hi) {
+    if (!has_cubes) return;
+    for (int bin = 255; bin >= 0; bin--) {
+        for (int n = view_storage.debris.head[bin]; n; ) {
+            const shard_t *q = &view_storage.debris.cubes[n-1];
+            /* One voxel of overlap covers the rotating half-diagonal. */
+            if ((lo != STRIDE / 2 || q->side > -65536) &&
+                (hi != STRIDE / 2 || q->side < 65536)) draw_cube(q, lo, hi);
+            n = q->next;
+        }
+    }
+}
+#endif
+
+/* Fine spray stays small. Polygon close-ups already drew solid debris
+ * in both bands. Ray frames draw the smaller dungeon set here. */
 static void pieces(void) {
+#ifdef POLY
+    if (bestiary_active && !has_spray) return;
+#endif
     int px, py, pz, piece;
     unsigned colour;
-
     for (int i = 0; (piece = vox_piece(i, &px, &py, &pz, &colour)); i++) {
+        if (piece == 2) {
+#ifdef POLY
+            if (bestiary_active) continue;
+#endif
+            shard_t cube;
+            locate_cube(&cube, i, px, py, pz, colour);
+            draw_cube(&cube, 0, STRIDE);
+            continue;
+        }
         sh2z_fx_t rx = (px << 12) - job.ex, ry = (py << 12) - job.ey;
         sh2z_fx_t t = sh2z_mul(rx, job.c) + sh2z_mul(ry, job.s);
         sh2z_fx_t u = sh2z_mul(ry, job.c) - sh2z_mul(rx, job.s);
         if (t < job.t_near || t > job.t_far) continue;
-
-        int32_t scale = (int32_t)(inv_t[(t - job.t_near) >> INV_STEP] >> 4);   /* focal / depth, Q12 */
+        int32_t scale = (int32_t)(inv_t[(t - job.t_near) >> INV_STEP] >> 4);
         int fine_x = job.cols > VIEW_W, fine_y = job.rows > VIEW_H;
         int col = job.cols / 2 + (((u >> 8) * scale) >> (20 - fine_x));
         int row = (job.horizon << fine_y) + (((job.eye_h * 16 - pz) * scale) >> (16 - fine_y));
         if ((unsigned)col >= (unsigned)job.cols || (unsigned)row >= (unsigned)job.rows) continue;
         int x = fine_x ? col & ~1 : col * 2;
         uint8_t *at = (uint8_t *)(job.fb + FB_PIXELS) + row * effect_stride() + x;
-        if (piece == 2) {
-            /* Larger pieces keep a lit top and a darker side as they fall. */
-            unsigned material = colour & ~7u;
-            int rows = fine_y ? 4 : 2;
-            for (int dy = 0; dy < rows && row + dy < job.rows; dy++) {
-                *(pair_t *)(at + dy * effect_stride()) = vox_wtab[material + (dy < rows / 2 ? 7 : 6)];
-                if (x + 2 < STRIDE)
-                    *(pair_t *)(at + dy * effect_stride() + 2) = vox_wtab[material + (dy < rows / 2 ? 6 : 4)];
-            }
-        } else {
-            *(pair_t *)at = vox_wtab[colour];
-            if (fine_y && row + 1 < job.rows) *(pair_t *)(at + effect_stride()) = vox_wtab[colour];
-        }
+        *(pair_t *)at = vox_wtab[colour];
+        if (fine_y && row + 1 < job.rows) *(pair_t *)(at + effect_stride()) = vox_wtab[colour];
     }
 }
 
@@ -1302,7 +1404,8 @@ static void draw_actor_pose(const vox_creature_t *actor, const vcol_t model[CELL
     int hero = !actor->kind;
     int body_height = staged ? vox_body_height(model) : COL_MAXH;
     int cut = sliced ? (body_height + 2) / 3 : 0;
-    int articulated = staged && vox_death_articulated(blow.style);
+    int articulated = staged && (vox_death_articulated(blow.style) ||
+        (hero && blow.style == DEATH_COLLAPSE));
     int face = staged ? vox_death_face(blow.style, age, actor->face) : actor->face;
     /* Slabs slide apart along one axis. Paint the one farthest along
      * the viewing direction first, followed by the base and near slab. */
@@ -1363,15 +1466,16 @@ static void draw_actor_pose(const vox_creature_t *actor, const vcol_t model[CELL
     }
     if (flames) draw_flames(actor, ground, age, 1);
     if (staged && blow.style == DEATH_SPARK) draw_lightning(actor, ground, body_height, age);
-    if (staged && blow.style == DEATH_ARROW_SHOT) {
-        for (int i = 0; i < 4; i++) {
+    if (staged && (blow.style == DEATH_ARROW_SHOT || (hero && blow.style == DEATH_DART))) {
+        int length = blow.style == DEATH_DART ? 2 : 4;
+        for (int i = 0; i < length; i++) {
             int x = CELL / 2 - blow.dx * (2 + i);
             int y = CELL / 2 - blow.dy * (2 + i);
             int z = body_height * 2 / 3;
             vox_death_pose(blow, age, body_height, hero, &x, &y, &z);
             if (z >= 0)
-                draw_small_voxel((actor->x + x) * 65536, (actor->y + y) * 65536,
-                                 ground + altitude + z + 1, vox_stone_material + (i == 3 ? 7 : 5));
+                draw_effect_voxel((actor->x + x) * 65536, (actor->y + y) * 65536,
+                                  ground + altitude + z + 1, vox_stone_material + (i == length - 1 ? 7 : 5), 1);
         }
     }
 
@@ -1850,14 +1954,16 @@ void persp_bestiary(uint16_t *fb, int kind, uint16_t yaw, unsigned pose, int zoo
     int32_t ty = ((y + CELL / 2) << 16) - c * pan + s * ahead;
     int pull = age >= 0 && vox_death_articulated(blow.style) ? -228 :
                zoom ? -273 : kind && blow.style != DEATH_SLICES ? -265 : -240;
+    const vcol_t (*model)[CELL] = death_model(kind, face, blow, age);
+    vox_preview_begin(kind, face, x, y, blow, model, age, scratch.book.debris);
 #ifdef POLY
     set_camera(fb, tx, ty, s, c, pull, 0, PERSP_RES_FINE);
+    prepare_debris(age >= release, -1);
     vox_creature_t preview = { .x = x, .y = y + lunge, .kind = kind, .face = face, .attack = pose };
     poly_bestiary(&scratch.book.stage[0], CX, CY, zoom, age < 0 ? &preview : 0);
 #else
     render_view(fb, tx, ty, s, c, pull, 0, PERSP_RES_FINE, 0);
 #endif
-    const vcol_t (*model)[CELL] = death_model(kind, face, blow, age);
     if (age >= 0 && age < release) {
         vox_creature_t actor = { .x = x, .y = y, .kind = kind, .face = face };
         draw_actor_pose(&actor, model, 1, 0, blow, age);
@@ -1866,10 +1972,110 @@ void persp_bestiary(uint16_t *fb, int kind, uint16_t yaw, unsigned pose, int zoo
         (blow.style == DEATH_ARROW_SHOT || blow.style == DEATH_ARROW))
         persp_defeat_arrow(x + CELL / 2 - blow.dx * 9, y + CELL / 2 - blow.dy * 9,
                            x + CELL / 2, y + CELL / 2, (age + 9) * 32);
-    vox_preview_begin(kind, face, x, y, blow, model, age, scratch.book.debris);
     if (age >= 0) pieces();
     vox_preview_end();
 }
+
+#ifdef ENCOUNTER
+static void encounter_shot(int x, int y, int hero_y, int t, int solo, death_style_t style) {
+    /* Stage the incoming projectile along the same axis as the recoil.
+     * Reflected bolts and traps enter from outside the shot. */
+    int bolt = vox_death_elemental(style);
+    int from = solo ? y - 10 : y + 6;
+    int distance = hero_y + 2 - from;
+    int tip = from * 65536 + distance * (t - STRIKE_AT + 24) * 65536 / 24;
+    int length = !bolt ? (style == DEATH_DART ? 2 : 5) : 6;
+    for (int i = length - 1; i >= 0; i--) {
+        unsigned colour = i ? vox_stone_material : vox_ice_material;
+        int z = 7;
+        if (style == DEATH_FLAME) colour = vox_flame_materials[2 - i / 2];
+        if (style == DEATH_FROST) colour = vox_ice_material;
+        if (style == DEATH_SPARK) {
+            colour = vox_flame_materials[2];
+            z += ((i + t) & 2) - 1;
+        }
+        int py = tip - i * 65536;
+        shard_t shot;
+        position_cube(&shot, (x + 4) * 65536, py, z * 16, colour, 0);
+        draw_cube(&shot, 0, STRIDE);
+        if (bolt && i < 3 && style != DEATH_SPARK) {
+            shot.z += 16;
+            draw_cube(&shot, 0, STRIDE);
+        }
+    }
+}
+
+/* The attacker faces +Y, the swordsman -Y. Keep the hero's final position
+ * and facing for the particle simulation, including on skipped frames. */
+void persp_encounter(uint16_t *fb, int t, uint16_t yaw, int pull, int kind, death_style_t style) {
+    enum { CX = MAP_W / 2, CY = MAP_H / 2 };
+    int x = CX * CELL, y = CY * CELL;
+    int attack = t < 46 ? 0 : t < 78 ? 12 : t < 100 ? 8 : t < 122 ? 4 : 0;
+    int reach = t < 46 ? 1 : t < 74 ? 0 : t < STRIKE_AT ? (t - 74) / 2 :
+                t < 98 ? 5 : t < 114 ? 5 - (t - 98) / 4 : 1;
+    int recoil = t < STRIKE_AT ? 0 : t < STRIKE_AT + 12 ? (t - STRIKE_AT) / 4 : 3;
+    unsigned guard = t < 23 || t >= STRIKE_AT ? 0 : t < 31 ? VOX_RAISE :
+                     t < 72 ? VOX_SHOW : VOX_LOWER;
+    int trap = style == DEATH_ARROW_SHOT || style == DEATH_DART;
+    int solo = !kind;
+    int quiet = style == DEATH_COLLAPSE;
+    int bolt = vox_death_elemental(style);
+    if (solo) guard = 0;
+    if (bolt) reach = 0;
+    int hero_y = y + 13 + recoil;
+    if (style == DEATH_ARROW_SHOT) hero_y = y + 7;
+    else if (quiet || style == DEATH_SPARK || style == DEATH_FLAME) hero_y = y + 12;
+    else if (style == DEATH_FROST || style == DEATH_FLATTEN) hero_y = y + 16;
+    vox_creature_t actors[2] = {
+        { .x = x, .y = y + reach, .kind = kind, .attack = attack },
+        { .x = x, .y = hero_y, .face = 2, .attack = guard,
+          .z = !solo && !bolt && style != DEATH_FLATTEN && t >= STRIKE_AT + 3 && t < STRIKE_AT + 13 }
+    };
+    bestiary_active = 1;
+    n_bumped = 0;
+    sh2z_fx_t s, c;
+    sh2z_sincos(yaw, &s, &c);
+    /* Follow the recoil, then frame the killer and the fallen gear together. */
+    int track = t < TRACK_AT ? 0 : t < PORTRAIT_AT ?
+                (t - TRACK_AT) * 256 / (PORTRAIT_AT - TRACK_AT) : 256;
+    int eased = ((track * track >> 8) * (768 - 2 * track)) >> 8;
+    int follow = t < STRIKE_AT ? 0 : t < BREAK_AT ?
+                 (t - STRIKE_AT) * 256 / (BREAK_AT - STRIKE_AT) : 256;
+    int centre = ((y + 12) << 16) + follow * 3 * 256 - eased * 2 * 256;
+    if (solo) centre = ((y + 16) << 16) + follow * 4 * 256;
+    set_camera(fb, ((x + 4) << 16) + c * 3, centre + s * 3, s, c, pull, 0, PERSP_RES_FINE);
+    death_blow_t blow = { style, 0, 1 };
+    int release = vox_hero_death_ticks(blow.style);
+    int age = t < STRIKE_AT ? -1 : t < BREAK_AT ?
+              (t - STRIKE_AT) * release / (BREAK_AT - STRIKE_AT) :
+              t < BREAK_AT + 50 ? release + (t - BREAK_AT) / 5 :
+              release + 10 + (t - BREAK_AT - 50) / 3;
+    /* Use the same articulated finish as the Bestiary once contact
+     * has been made. The shot keeps the hero nearest at that point. */
+    int staged = age >= 0 && (vox_death_articulated(style) || style == DEATH_SLICES || quiet || trap);
+    const vcol_t (*body)[CELL] = age < 0 ? hero_dressed(guard) : death_model(0, 2, blow, age);
+    /* Stop at the last flight tick, before even the first landed
+     * chunk can expire. Keep Bestiary and dungeon lifetimes unchanged. */
+    if (age >= release)
+        age = release + vox_settle_age(age - release);
+    vox_preview_begin(0, 2, x, actors[1].y, blow, body, age, scratch.book.debris);
+    /* The first 60% vanish at contact. The next 10% dissolve
+     * during the orbit, leaving the last 30% on the stone. */
+    int elapsed = t - (TRACK_AT + 16);
+    if (elapsed < 0) elapsed = 0;
+    if (elapsed > VOX_DISSOLVE_TICKS) elapsed = VOX_DISSOLVE_TICKS;
+    prepare_debris(age >= release, elapsed);
+    int pool = t < BREAK_AT ? 0 : t < TRACK_AT ? 1 + (t - BREAK_AT) * 5 / (TRACK_AT - BREAK_AT) : 6;
+    int show_hero = !staged && age < release;
+    poly_encounter(CX, CY, tops[M_FLOOR], actors + solo, !solo + show_hero, quiet ? 0 : pool);
+    if (t >= STRIKE_AT - 24 && t < STRIKE_AT && (trap || bolt))
+        encounter_shot(x, y, hero_y, t, solo, style);
+    if (staged && age < release)
+        draw_actor_pose(&actors[1], body, 1, actors[1].z, blow, age);
+    if (age >= 0) pieces();
+    vox_preview_end();
+}
+#endif
 
 void persp_bestiary_end(void) {
     if (!bestiary_active) return;

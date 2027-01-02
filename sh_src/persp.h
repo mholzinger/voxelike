@@ -40,6 +40,12 @@ void persp_stair_hop(int sink, int offset, int hop);
 void persp_arrival_hero(int altitude);
 void persp_bestiary(uint16_t *fb, int kind, uint16_t yaw, unsigned pose, int zoom, death_blow_t blow, int age);
 void persp_bestiary_end(void);
+#ifdef ENCOUNTER
+/* Stage time stops at contact. All other cues use this same clock. */
+enum { STRIKE_AT = 84, HIT_STOP = 12, BREAK_AT = 136, TRACK_AT = 194,
+       PORTRAIT_AT = 296, FADE_AT = PORTRAIT_AT + 120, SCENE_END = FADE_AT + 48 };
+void persp_encounter(uint16_t *fb, int t, uint16_t yaw, int pull, int kind, death_style_t style);
+#endif
 void persp_graveyard_begin(void);
 void persp_graveyard(uint16_t *fb, int travel, int zoom);
 

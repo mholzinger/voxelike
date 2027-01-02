@@ -509,18 +509,28 @@ rogue_note_kill(unsigned long id, int weapon, int launched)
 
 /* Play the fatal blow while Rogue's dungeon still occupies its screen. */
 extern void __real_death(char monst);
-extern void plat_death(death_blow_t blow);
+extern void plat_death(death_blow_t blow, int attacker);
 
 void
 __wrap_death(char monst)
 {
     death_blow_t blow;
+    /* Rogue uses 'b' for the hero's own reflected bolt. A monster
+     * bolt retains its caster's letter. Hypothermia comes from I. */
+    int attacker = monst >= 'A' && monst <= 'Z' ? monst - 'A' + 1 : 0;
     blow.style = death_style(monst);
+#ifdef ENCOUNTER
+    if (monst == 'h') {
+        attacker = 'I' - 'A' + 1;
+        blow.style = DEATH_FROST;
+    }
+    if (monst == 'd') blow.style = DEATH_DART;
+#endif
     blow.dx = attack_dx;
     blow.dy = attack_dy;
     if (bolt_fatal) blow = fatal_bolt;
     bolt_fatal = 0;
-    plat_death(blow);
+    plat_death(blow, attacker);
     __real_death(monst);
 }
 

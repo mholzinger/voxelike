@@ -31,6 +31,7 @@ extern TERRAIN_KEPT uint8_t vox_wall_cap[CELL * CELL];
 int vox_is_wall(unsigned tile);
 extern uint16_t vox_wtab[256];             /* CRAM index -> doubled pixel word */
 extern const uint8_t vox_shadow_material;
+extern const uint8_t vox_ice_material;
 extern const uint8_t vox_stone_material;
 extern const uint8_t vox_blood_material;
 extern const uint8_t vox_flame_materials[3];
@@ -84,6 +85,7 @@ static inline const vcol_t *vox_model_column(const vcol_t model[CELL][CELL],
 /* The i'th loose voxel of something that died: where it is, in sixteenths
  * of a voxel, and its CRAM index. Returns 2 for a hero chunk, 1 for a
  * regular fragment, or 0 past the last one. */
+unsigned vox_piece_spin(int i);
 int vox_piece(int i, int *x, int *y, int *z, unsigned *colour);
 
 /* The i'th creature on screen. 0 past the last one. */
